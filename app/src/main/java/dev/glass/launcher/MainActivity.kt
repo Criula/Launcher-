@@ -18,6 +18,9 @@ import android.view.View
 import android.widget.OverScroller
 import android.widget.Toast
 import kotlin.concurrent.thread
+import kotlin.math.cos
+import kotlin.math.sin
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 class MainActivity : Activity() {
@@ -46,7 +49,7 @@ class MainActivity : Activity() {
     }
 }
 
-private class App(val label: String, val target: ComponentName, val icon: Drawable) { var glyph: Bitmap? = null }
+private class App(val label: String, val target: ComponentName, val icon: Drawable) { var glyph: Bitmap? = null; var busy = false }
 
 class GlassView(context: Context, private val onPick: () -> Unit) : View(context) {
     private val dp = resources.displayMetrics.density
@@ -56,6 +59,8 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     private var soft: Bitmap? = null
     private var scroll = 0f
     private val scroller = OverScroller(context)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val styles = context.getSharedPreferences("styles", Context.MODE_PRIVATE)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val shade = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -131,13 +136,29 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         sky.shader = LinearGradient(0f, 0f, 0f, height.toFloat(),
             intArrayOf(Color.rgb(147, 112, 92), Color.rgb(207, 160, 136), Color.rgb(76, 48, 36)), null, Shader.TileMode.CLAMP)
         c.drawPaint(sky)
-        val leaf = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(29, 23, 15) }
-        val r = java.util.Random(7)
-        repeat(1400) {
-            val x = width * (.45f + r.nextFloat() * .6f)
-            val y = height * (1f - r.nextFloat() * r.nextFloat() * .35f * (x / width))
-            c.drawCircle(x, y, (2f + r.nextFloat() * 5f) * dp, leaf)
+        val cloud = Paint(Paint.ANTI_ALIAS_FLAG)
+        for ((cx, cy, rad) in listOf(Triple(.2f, .3f, .55f), Triple(.85f, .18f, .45f), Triple(.55f, .62f, .7f))) {
+            cloud.shader = RadialGradient(cx * width, cy * height, rad * width,
+                Color.argb(120, 233, 196, 166), Color.argb(0, 233, 196, 166), Shader.TileMode.CLAMP)
+            c.drawCircle(cx * width, cy * height, rad * width, cloud)
         }
+        val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(36, 26, 16); strokeCap = Paint.Cap.ROUND }
+        val r = java.util.Random(7)
+        fun branch(x: Float, y: Float, a: Float, len: Float, w: Float) {
+            val x2 = x + cos(a) * len
+            val y2 = y + sin(a) * len
+            ink.strokeWidth = w
+            c.drawLine(x, y, x2, y2, ink)
+            if (w > 2 * dp) {
+                branch(x2, y2, a - .3f - r.nextFloat() * .5f, len * .76f, w * .65f)
+                branch(x2, y2, a + .3f + r.nextFloat() * .5f, len * .76f, w * .65f)
+            } else repeat(14) {
+                val lx = x2 + (r.nextFloat() - .5f) * 34 * dp
+                val ly = y2 + (r.nextFloat() - .5f) * 34 * dp
+                c.drawOval(lx - 4 * dp, ly - 2 * dp, lx + 4 * dp, ly + 2 * dp, ink)
+            }
+        }
+        branch(width * 1.02f, height * 1f, -2f, width * .2f, 9 * dp)
     }
 
     private fun blur(src: Bitmap): Bitmap {
@@ -195,52 +216,107 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         fill.colorFilter = tint
         c.drawPath(path, fill)
 
+        sharp?.let { wall ->
+            val half = s / 2f
+            val lens = Matrix()
+            lens.setTranslate(-x - half, -y - half)
+            lens.postScale(1 / 1.22f, 1 / 1.22f)
+            lens.postTranslate(half, half)
+            line.shader = BitmapShader(wall, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { setLocalMatrix(lens) }
+            line.alpha = 48
+            line.strokeWidth = 7 * s / 214f
+            c.drawPath(squircle(s, 3.5f * s / 214f), line)
+            line.alpha = 255
+        }
+
         fun warm(a: Int) = Color.argb(a, 255, 215, 185)
         fun dark(a: Int) = Color.argb(a, 30, 6, 0)
         val glow = intArrayOf(warm(22), warm(0), warm(0), warm(14))
         for (w in floatArrayOf(9f, 5f, 2f)) rim(c, s, 0f, w, 0f, 1f, glow, floatArrayOf(0f, .14f, .88f, 1f))
         rim(c, s, 0f, 2f, 1f, 0f, intArrayOf(dark(200), dark(0), dark(0), dark(140)), floatArrayOf(0f, .08f, .92f, 1f))
         rim(c, s, 2f, 1.8f, 1f, 0f, intArrayOf(warm(33), warm(0), warm(0), warm(28)), floatArrayOf(0f, .18f, .82f, 1f))
-        rim(c, s, 0f, 1.8f, 1f, 1f, intArrayOf(warm(77), warm(15), warm(0), warm(10), warm(61)), floatArrayOf(0f, .16f, .5f, .84f, 1f))
+        rim(c, s, 0f, 1.8f, 1f, 1f, intArrayOf(warm(125), warm(22), warm(0), warm(16), warm(100)), floatArrayOf(0f, .16f, .5f, .84f, 1f))
     }
 
-    private fun glyph(app: App, s: Int): Bitmap {
+    // Style 0: the app's own one-colour layer, else split the flat art. 1: split the middle only. 2: plain shape.
+    private fun glyph(app: App, n: Int, style: Int): Bitmap {
         val adaptive = app.icon as? AdaptiveIconDrawable
+        fun render(vararg layers: Drawable?): IntArray {
+            val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(b)
+            for (d in layers) {
+                if (d == null) continue
+                if (adaptive != null) d.setBounds(-n / 4, -n / 4, n + n / 4, n + n / 4) else d.setBounds(0, 0, n, n)
+                d.draw(canvas)
+            }
+            val px = IntArray(n * n)
+            b.getPixels(px, 0, n, 0, 0, n, n)
+            b.recycle()
+            return px
+        }
+        var mask: FloatArray? = null
         val mono: Drawable? = if (Build.VERSION.SDK_INT >= 33) adaptive?.monochrome else null
-        val art: Drawable = mono ?: adaptive?.foreground ?: app.icon
-        val side = when { mono != null -> s * 1.75f; adaptive != null -> s * 1.5f; else -> s * .7f }
-        val from = ((s - side) / 2).toInt()
-        val raw = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
-        art.setBounds(from, from, from + side.toInt(), from + side.toInt())
-        art.draw(Canvas(raw))
+        if (style == 0 && mono != null) {
+            val a = render(mono)
+            val m = FloatArray(n * n) { (a[it] ushr 24) / 255f }
+            val cover = m.count { it > .5f } / (n * n).toFloat()
+            if (cover in 0.02f..0.6f) mask = m
+        }
+        if (mask == null && style < 2) {
+            val px = if (adaptive != null) render(adaptive.background, adaptive.foreground) else render(app.icon)
+            mask = IconGlass.split(if (style == 1) IconGlass.zoom(px, n, .68f) else px, n)
+        }
+        val shape = mask ?: render(adaptive?.foreground ?: app.icon).let { a -> FloatArray(n * n) { (a[it] ushr 24) / 255f } }
+        val glass = Bitmap.createBitmap(IconGlass.shade(IconGlass.fit(shape, n), n), n, n, Bitmap.Config.ARGB_8888)
 
-        val out = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val out = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
-        val alpha = raw.extractAlpha()
-        val u = s / 214f
+        val alpha = glass.extractAlpha()
+        val u = n / 214f
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
         p.color = Color.argb(110, 35, 10, 0)
         p.maskFilter = BlurMaskFilter(7 * u, BlurMaskFilter.Blur.NORMAL)
         c.drawBitmap(alpha, 0f, 3 * u, p)
-        p.maskFilter = null
-        p.color = Color.argb(220, 255, 226, 202)
-        c.drawBitmap(alpha, 0f, -2 * u, p)
-        p.color = Color.WHITE
-        if (mono != null) {
-            p.shader = LinearGradient(0f, 0f, 0f, s.toFloat(), Color.rgb(208, 163, 131), Color.rgb(171, 126, 97), Shader.TileMode.CLAMP)
-            c.drawBitmap(alpha, 0f, 0f, p)
-        } else {
-            // No one-colour layer: map the colour art to peach by brightness
-            p.colorFilter = ColorMatrixColorFilter(floatArrayOf(
-                .135f, .265f, .05f, 0f, 105f,
-                .12f, .236f, .044f, 0f, 80f,
-                .105f, .206f, .039f, 0f, 60f,
-                0f, 0f, 0f, 1f, 0f))
-            c.drawBitmap(raw, 0f, 0f, p)
-        }
-        raw.recycle()
+        c.drawBitmap(glass, 0f, 0f, null)
+        // nothing may spill past the tile
+        val outside = squircle(n.toFloat(), 2 * u).apply { fillType = Path.FillType.INVERSE_WINDING }
+        c.drawPath(outside, Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) })
         alpha.recycle()
+        glass.recycle()
         return out
+    }
+
+    // Icons are processed one at a time off the main thread, so scrolling stays smooth
+    private fun request(app: App, s: Int) {
+        if (app.busy || worker.isShutdown) return
+        app.busy = true
+        val style = styles.getInt(app.target.flattenToString(), 0)
+        worker.execute {
+            val made = runCatching { glyph(app, s, style) }.getOrElse { Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888) }
+            post { app.glyph = made; app.busy = false; invalidate() }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        worker.shutdown()
+        super.onDetachedFromWindow()
+    }
+
+    private fun appAt(x: Float, y: Float): App? {
+        val cell = width / 4f
+        val row = (y + scroll - 56 * dp) / (cell * 1.12f)
+        if (row < 0) return null
+        return apps.getOrNull(row.toInt() * 4 + (x / cell).toInt().coerceIn(0, 3))
+    }
+
+    private fun cycleStyle(app: App) {
+        if (app.busy) return
+        val key = app.target.flattenToString()
+        val next = (styles.getInt(key, 0) + 1) % 3
+        styles.edit().putInt(key, next).apply()
+        app.glyph = null
+        invalidate()
+        Toast.makeText(context, "Icon style ${next + 1} of 3", Toast.LENGTH_SHORT).show()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -257,9 +333,9 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             canvas.save()
             canvas.translate(x, y)
             tile(canvas, x, y, s.toFloat(), bg)
-            val art = app.glyph?.takeIf { it.width == s }
-                ?: runCatching { glyph(app, s) }.getOrElse { Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888) }.also { app.glyph = it }
-            canvas.drawBitmap(art, 0f, 0f, null)
+            val art = app.glyph
+            if (art == null || art.width != s) request(app, s)
+            if (art != null) canvas.drawBitmap(art, 0f, 0f, null)
             canvas.restore()
             val name = TextUtils.ellipsize(app.label, text, cell - 8 * dp, TextUtils.TruncateAt.END)
             canvas.drawText(name, 0, name.length, x + s / 2f, y + s + 18 * dp, text)
@@ -269,10 +345,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     private fun limit() = max(0f, 56 * dp + ((apps.size + 3) / 4) * width / 4f * 1.12f - height + 72 * dp)
 
     private fun launch(x: Float, y: Float) {
-        val cell = width / 4f
-        val row = (y + scroll - 56 * dp) / (cell * 1.12f)
-        if (row < 0) return
-        val app = apps.getOrNull(row.toInt() * 4 + (x / cell).toInt().coerceIn(0, 3)) ?: return
+        val app = appAt(x, y) ?: return
         val open = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.target)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         runCatching { context.startActivity(open) }.onFailure {
@@ -290,7 +363,10 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             scroller.fling(0, scroll.toInt(), 0, -velocityY.toInt(), 0, 0, 0, limit().toInt()); postInvalidateOnAnimation(); return true
         }
         override fun onSingleTapUp(e: MotionEvent): Boolean { launch(e.x, e.y); return true }
-        override fun onLongPress(e: MotionEvent) { onPick() }
+        override fun onLongPress(e: MotionEvent) {
+            val app = appAt(e.x, e.y)
+            if (app != null) cycleStyle(app) else onPick()
+        }
     })
 
     override fun onTouchEvent(event: MotionEvent) = gestures.onTouchEvent(event)

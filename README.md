@@ -26,4 +26,4 @@ Open the repository's Actions tab, pick the latest run and download `glass-launc
 Unzip it, open the APK on your phone and allow the install. Open it and try it before choosing it as your home app.
 Uninstall the old copy before installing a newer build.
 
-Long-press the screen to pick a wallpaper.
+Long-press an icon to try its other styles. Long-press the very top of the screen to pick a wallpaper.
