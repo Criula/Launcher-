@@ -1,0 +1,31 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unpack the zip into the repo
+        run: |
+          zip=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -n "$zip" ]; then
+            unzip -oq "$zip" -d /tmp/unpacked
+            rm -rf /tmp/unpacked/glass-launcher/.github
+            cp -r /tmp/unpacked/glass-launcher/. .
+            rm "$zip"
+            git config user.name github-actions
+            git config user.email github-actions@github.com
+            git add -A
+            git commit -qm "Unpack glass launcher"
+            git push -q
+          fi
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v5
+        with: { name: glass-launcher-apk, path: app/build/outputs/apk/debug/app-debug.apk }
