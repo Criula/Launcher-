@@ -1,6 +1,5 @@
 package dev.glass.launcher;
 
-import java.util.ArrayDeque;
 import java.util.HashMap;
 
 /** Splits a flat icon into its symbol and shades it as glass. Plain Java, no AI, testable off-device. */
@@ -9,10 +8,14 @@ public final class IconGlass {
         float t = Math.max(0, Math.min(1, (v - a) / (b - a)));
         return t * t * (3 - 2 * t);
     }
-    private static float lin(int c) {
-        float v = c / 255f;
-        return v <= .04045f ? v / 12.92f : (float) Math.pow((v + .055f) / 1.055f, 2.4);
+    private static final float[] LIN = new float[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            float v = i / 255f;
+            LIN[i] = v <= .04045f ? v / 12.92f : (float) Math.pow((v + .055f) / 1.055f, 2.4);
+        }
     }
+    private static float lin(int c) { return LIN[c]; }
     private static float f(float t) { return t > .008856f ? (float) Math.cbrt(t) : 7.787f * t + 16f / 116; }
     private static float dist(float[][] c, int i, int j) {
         float l = c[0][i] - c[0][j], a = c[1][i] - c[1][j], b = c[2][i] - c[2][j];
@@ -52,13 +55,14 @@ public final class IconGlass {
         int[] box = box(solid, n);
         boolean plate = box[0] >= .72f * box[1] * box[2] && box[0] >= .25f * n * n;
         float[] out = plate ? segment(lab, solid, n, 0) : alpha;   // a free-standing logo is already a symbol
+        denoise(out, n);
         despeckle(out, n);
         if (sum(out) < .012f * n * n) out = otsu(lab[0], solid);
         return out;
     }
 
     private static float[] segment(float[][] lab, boolean[] region, int n, int depth) {
-        boolean[] core = erode(region, n, 3);
+        boolean[] core = erode(region, n, Math.max(3, n / 60));
         HashMap<Integer, int[]> bins = new HashMap<>();
         int[] best = {0, 0};
         int area = 0;
@@ -74,44 +78,47 @@ public final class IconGlass {
         // flood the background in from the edge; follows gradients, stops at sharp edges
         int[] from = new int[n * n];
         java.util.Arrays.fill(from, -1);
-        ArrayDeque<Integer> q = new ArrayDeque<>();
+        int[] q = new int[n * n];
+        int head = 0, tail = 0;
         for (int i = 0; i < n * n; i++)
-            if (region[i] && !core[i] && dist(lab, i, seed) < 14) { from[i] = i; q.add(i); }
-        int bg = q.size();
+            if (region[i] && !core[i] && dist(lab, i, seed) < 14) { from[i] = i; q[tail++] = i; }
         int[] step = {-1, 1, -n, n};
-        while (!q.isEmpty()) {
-            int p = q.poll();
+        while (head < tail) {
+            int p = q[head++];
             for (int s : step) {
                 int k = p + s;
                 if (k < 0 || k >= n * n || !region[k] || from[k] >= 0) continue;
-                if (dist(lab, k, p) < 2.8f && dist(lab, k, seed) < 45) { from[k] = k; q.add(k); bg++; }
+                if (dist(lab, k, p) < 515f / n && dist(lab, k, seed) < 45) { from[k] = k; q[tail++] = k; }
             }
         }
+        int bg = tail;
         if (bg < .12f * area) return otsu(lab[0], region);
         // fit a flat gradient to the background, so shading behind the symbol doesn't count as symbol
-        double[][] plane = fit3(lab, from, n);
+        boolean[] use = new boolean[n * n];
+        for (int i = 0; i < n * n; i++) use[i] = from[i] == i;
+        double[][] plane = fit3(lab, use, n);
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < n * n; i++) use[i] &= off(lab, plane, i, n) < 7;
+            plane = fit3(lab, use, n);
+        }
         float[] d = new float[n * n];
         float max = 24;
         for (int i = 0; i < n * n; i++) {
-            if (!region[i] || from[i] == i) continue;
-            double x = (i % n) / (double) n, y = (i / n) / (double) n, t = 0;
-            for (int c = 0; c < 3; c++) {
-                double e = lab[c][i] - (plane[c][0] + plane[c][1] * x + plane[c][2] * y);
-                t += e * e;
-            }
-            d[i] = (float) Math.sqrt(t);
+            if (!region[i]) continue;
+            float t = off(lab, plane, i, n);
+            d[i] = from[i] == i && t < 14 ? 0 : t;
             max = Math.max(max, d[i]);
         }
         float[] out = new float[n * n];
         for (int i = 0; i < n * n; i++)
-            out[i] = smooth(8, 22, d[i]) * (.6f + .4f * Math.min(1, d[i] / (.85f * max)));
+            out[i] = smooth(8, 22, d[i]) * (.5f + .5f * Math.min(1, d[i] / (.85f * max)));
         // a plate drawn inside the icon (box within a box): look inside it for the real symbol
         boolean[] mark = new boolean[n * n];
         for (int i = 0; i < n * n; i++) mark[i] = out[i] > .35f;
         boolean[] solid = largest(fill(mark, n), n);
         int[] box = box(solid, n);
-        if (depth < 2 && box[0] > .87f * box[1] * box[2] && Math.abs(box[1] - box[2]) < .12f * box[1] && box[1] > .38f * n && box[2] > .38f * n) {
-            float[] in = segment(lab, erode(solid, n, 3), n, depth + 1);
+        if (depth < 2 && box[0] > .87f * box[1] * box[2] && Math.abs(box[1] - box[2]) < .12f * box[1] && thick(mark, solid, n) && box[1] > .38f * n && box[2] > .38f * n) {
+            float[] in = segment(lab, erode(solid, n, Math.max(3, n / 60)), n, depth + 1);
             if (sum(in) > .025f * box[0]) return in;
         }
         if (sum(out) > .6f * area)
@@ -123,10 +130,18 @@ public final class IconGlass {
         return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
     }
-    private static double[][] fit3(float[][] lab, int[] from, int n) {
+    private static float off(float[][] lab, double[][] plane, int i, int n) {
+        double x = (i % n) / (double) n, y = (i / n) / (double) n, t = 0;
+        for (int c = 0; c < 3; c++) {
+            double e = lab[c][i] - (plane[c][0] + plane[c][1] * x + plane[c][2] * y);
+            t += e * e;
+        }
+        return (float) Math.sqrt(t);
+    }
+    private static double[][] fit3(float[][] lab, boolean[] use, int n) {
         double[][] a = new double[3][3], b = new double[3][3], out = new double[3][3];
         for (int i = 0; i < n * n; i++) {
-            if (from[i] != i) continue;
+            if (!use[i]) continue;
             double[] v = {1, (i % n) / (double) n, (i / n) / (double) n};
             for (int r = 0; r < 3; r++) {
                 for (int k = 0; k < 3; k++) a[r][k] += v[r] * v[k];
@@ -143,6 +158,29 @@ public final class IconGlass {
             }
         }
         return out;
+    }
+
+    private static boolean thick(boolean[] mark, boolean[] solid, int n) {
+        boolean[] a = erode(solid, n, n / 14), b = erode(solid, n, n / 12);
+        int band = 0, on = 0;
+        for (int i = 0; i < n * n; i++)
+            if (a[i] && !b[i]) { band++; if (mark[i]) on++; }
+        return on > .6f * band;
+    }
+    /** Remove dense speckle texture (sparkles, noise) when a clean symbol remains without it. */
+    private static void denoise(float[] m, int n) {
+        float[] edge = new float[n * n];
+        for (int i = n; i < n * n - n; i++)
+            if (m[i] > .3f && (m[i - 1] <= .3f || m[i + 1] <= .3f || m[i - n] <= .3f || m[i + n] <= .3f)) edge[i] = 1;
+        float[] dense = blur(edge, n, n / 36);
+        float all = sum(m), keep = 0;
+        for (int i = 0; i < n * n; i++) {
+            int edgeGap = Math.min(Math.min(i % n, n - 1 - i % n), Math.min(i / n, n - 1 - i / n));
+            if (edgeGap > .24f * n) dense[i] = 0;
+            if (dense[i] <= .19f) keep += m[i];
+        }
+        if (keep > .97f * all || keep < .4f * all) return;
+        for (int i = 0; i < n * n; i++) if (dense[i] > .19f) m[i] = 0;
     }
 
     private static float[] otsu(float[] l, boolean[] region) {
@@ -167,13 +205,16 @@ public final class IconGlass {
 
     private static boolean[] fill(boolean[] mask, int n) {
         boolean[] open = new boolean[n * n];
-        ArrayDeque<Integer> q = new ArrayDeque<>();
+        int[] q = new int[n * n], step = {-1, 1, -n, n};
+        int head = 0, tail = 0;
         for (int i = 0; i < n * n; i++)
-            if (!mask[i] && (i < n || i >= n * (n - 1) || i % n == 0 || i % n == n - 1)) { open[i] = true; q.add(i); }
-        while (!q.isEmpty()) {
-            int p = q.poll();
-            for (int k : new int[]{p % n > 0 ? p - 1 : -1, p % n < n - 1 ? p + 1 : -1, p - n, p + n})
-                if (k >= 0 && k < n * n && !mask[k] && !open[k]) { open[k] = true; q.add(k); }
+            if (!mask[i] && (i < n || i >= n * (n - 1) || i % n == 0 || i % n == n - 1)) { open[i] = true; q[tail++] = i; }
+        while (head < tail) {
+            int p = q[head++];
+            for (int s : step) {
+                int k = p + s;
+                if (k >= 0 && k < n * n && !mask[k] && !open[k]) { open[k] = true; q[tail++] = k; }
+            }
         }
         boolean[] solid = new boolean[n * n];
         for (int i = 0; i < n * n; i++) solid[i] = !open[i];
@@ -223,28 +264,23 @@ public final class IconGlass {
         for (int i : best) o[i] = true;
         return o;
     }
-    /** Drop specks, and ragged texture (sparkles, noise) when a clean shape is also there. */
+    /** Drop specks, and decoration that runs off the edge when a centred symbol exists. */
     private static void despeckle(float[] m, int n) {
         boolean[] on = new boolean[n * n];
         for (int i = 0; i < n * n; i++) on[i] = m[i] > .3f;
         java.util.List<int[]> list = parts(on, n);
-        boolean[] ragged = new boolean[list.size()];
-        int clean = 0;
+        boolean[] off = new boolean[list.size()];
+        int margin = n / 23;
+        float inner = 0, outer = 0;
         for (int c = 0; c < list.size(); c++) {
-            int edge = 0;
-            boolean off = false;
-            for (int p : list.get(c)) {
-                off |= p % n < 8 || p % n > n - 9 || p / n < 8 || p / n > n - 9;
-                if (p < n || p >= n * (n - 1) || !on[p - 1] || !on[(p + 1) % (n * n)] || !on[p - n] || !on[p + n]) edge++;
-            }
-            ragged[c] = edge > (off ? .07f : .42f) * list.get(c).length && list.get(c).length > n * n * .006f;
-            if (!ragged[c] && !off) clean = Math.max(clean, list.get(c).length);
+            for (int p : list.get(c))
+                off[c] |= p % n < margin || p % n >= n - margin || p / n < margin || p / n >= n - margin;
+            if (off[c]) outer += list.get(c).length; else inner += list.get(c).length;
         }
-        for (int c = 0; c < list.size(); c++) {
-            int size = list.get(c).length;
-            if (size < n * n * .0006f || (ragged[c] && size < 1.5f * clean))
+        boolean drop = inner > .01f * n * n && inner >= .4f * outer;
+        for (int c = 0; c < list.size(); c++)
+            if (list.get(c).length < n * n * .0004f || (drop && off[c]))
                 for (int p : list.get(c)) m[p] = 0;
-        }
     }
 
     /** Centre the symbol and give every icon the same optical size. */
@@ -267,39 +303,248 @@ public final class IconGlass {
         return o;
     }
 
-    /** Bevel the symbol: estimate its surface from a blur of the mask and light it from above and below. */
-    public static int[] shade(float[] m, int n) {
-        float[] h = m.clone();
-        int r = Math.max(2, n / 70);
+    private static float[] blur(float[] a, int n, int r) {
+        float[] t = new float[n * n], o = new float[n * n];
         for (int pass = 0; pass < 2; pass++) {
-            float[] src = h.clone();
-            boolean across = pass == 0;
-            for (int y = 0; y < n; y++)
-                for (int x = 0; x < n; x++) {
-                    float t = 0;
-                    for (int k = -r; k <= r; k++)
-                        t += src[across ? y * n + Math.max(0, Math.min(n - 1, x + k)) : Math.max(0, Math.min(n - 1, y + k)) * n + x];
-                    h[y * n + x] = t / (2 * r + 1);
+            float[] in = pass == 0 ? a : t, out = pass == 0 ? t : o;
+            int step = pass == 0 ? 1 : n, line = pass == 0 ? n : 1;
+            for (int l = 0; l < n; l++) {
+                float sum = 0;
+                for (int k = -r; k <= r; k++) sum += in[l * line + Math.max(0, Math.min(n - 1, k)) * step];
+                for (int k = 0; k < n; k++) {
+                    out[l * line + k * step] = sum / (2 * r + 1);
+                    sum += in[l * line + Math.min(n - 1, k + r + 1) * step] - in[l * line + Math.max(0, k - r) * step];
                 }
+            }
         }
+        return o;
+    }
+
+    /** One sheet of glass over the buffers: bevel, hairline highlight and, if raised, its own shadow. */
+    private static void paint(float[] mask, int m, float[][] p, boolean raised) {
+        float[] d = new float[m * m];
+        for (int i = 0; i < m * m; i++) d[i] = mask[i] > .3f ? 1e4f : 0;
+        for (int y = 1; y < m - 1; y++)
+            for (int x = 1; x < m - 1; x++) {
+                int i = y * m + x;
+                d[i] = Math.min(d[i], Math.min(Math.min(d[i - 1] + 1, d[i - m] + 1), Math.min(d[i - m - 1] + 1.41f, d[i - m + 1] + 1.41f)));
+            }
+        for (int y = m - 2; y > 0; y--)
+            for (int x = m - 2; x > 0; x--) {
+                int i = y * m + x;
+                d[i] = Math.min(d[i], Math.min(Math.min(d[i + 1] + 1, d[i + m] + 1), Math.min(d[i + m + 1] + 1.41f, d[i + m - 1] + 1.41f)));
+            }
+        float[] h = blur(blur(mask, m, m / 80), m, m / 80);
+        float[] cast = raised ? blur(mask, m, m / 60) : null;
+        int drop = m / 80;
+        for (int y = 1; y < m - 1; y++)
+            for (int x = 1; x < m - 1; x++) {
+                int i = y * m + x;
+                float v = mask[i];
+                if (raised && y > drop) {
+                    float keep = 1 - .34f * cast[i - drop * m] * (1 - v);
+                    p[0][i] *= keep; p[1][i] *= keep; p[2][i] *= keep;
+                }
+                if (v <= .01f) continue;
+                float gx = h[i + 1] - h[i - 1], gy = h[i + m] - h[i - m], len = (float) Math.sqrt(gx * gx + gy * gy) + 1e-6f;
+                float nx = -gx / len, ny = -gy / len, facing = -.35f * nx - .94f * ny;
+                float lit = facing > 0 ? facing * facing : .55f * facing * facing;
+                float rim = Math.min(1, (float) Math.exp(-(d[i] - 1) / (m * .0062f)) * (.42f + .75f * lit));
+                float t = Math.max(0, Math.min(1, (y / (float) m - .2f) / .6f));
+                float dim = 1 - .13f * (float) Math.exp(-d[i] / (m * .022f)) * Math.max(0, ny);
+                float cr = (211 - 38 * t) * dim, cg = (167 - 40 * t) * dim, cb = (136 - 39 * t) * dim;
+                p[0][i] = (cr + (255 - cr) * rim) * v + p[0][i] * (1 - v);
+                p[1][i] = (cg + (233 - cg) * rim) * v + p[1][i] * (1 - v);
+                p[2][i] = (cb + (212 - cb) * rim) * v + p[2][i] * (1 - v);
+                p[3][i] = v + p[3][i] * (1 - v);
+            }
+    }
+
+    /** Glass symbol with soft shadow. Takes a mask at size m, returns ARGB at m/2 (smooth edges). */
+    public static int[] bevel(float[] mask, int m) {
+        float[] shadow = blur(blur(mask, m, m / 45), m, m / 45);
+        float[][] p = new float[4][m * m];
+        int drop = m / 60;
+        for (int i = drop * m; i < m * m; i++) {
+            float a = .42f * shadow[i - drop * m];
+            p[0][i] = 35 * a; p[1][i] = 10 * a; p[3][i] = a;
+        }
+        // two sheets only for clearly two-tone art: judge smoothed tones away from the outline
+        float[] tone = blur(mask, m, m / 120);
+        int all = 0, strong = 0, between = 0, gap = m / 50;
+        for (int i = gap * m; i < m * m - gap * m; i++) {
+            if (mask[i - gap] <= .3f || mask[i + gap] <= .3f || mask[i - gap * m] <= .3f || mask[i + gap * m] <= .3f) continue;
+            all++;
+            if (tone[i] > .86f) strong++;
+            else if (tone[i] > .76f) between++;
+        }
+        if (strong > .2f * all && strong < .8f * all && between < .08f * all) {
+            float[] back = new float[m * m], front = new float[m * m];
+            for (int i = 0; i < m * m; i++) {
+                back[i] = Math.min(mask[i], .62f);
+                front[i] = smooth(.78f, .84f, tone[i]) * smooth(.3f, .7f, mask[i]);
+            }
+            paint(back, m, p, false);
+            paint(front, m, p, true);
+        } else paint(mask, m, p, false);
+        float[] pr = p[0], pg = p[1], pb = p[2], pa = p[3];
+        int n = m / 2;
         int[] out = new int[n * n];
-        for (int y = 1; y < n - 1; y++)
-            for (int x = 1; x < n - 1; x++) {
-                int i = y * n + x;
-                if (m[i] < .02f) continue;
-                float gx = h[i + 1] - h[i - 1], gy = h[i + n] - h[i - n], g = (float) Math.sqrt(gx * gx + gy * gy);
-                float edge = Math.min(1, g * r * 1.9f), ny = g > 0 ? -gy / g : 0, nx = g > 0 ? -gx / g : 0;
-                float facing = -.45f * nx - .89f * ny;
-                float lit = facing > 0 ? facing * facing : .6f * facing * facing;
-                float rim = Math.min(1, edge * edge * (.15f + 1.05f * lit));
-                float t = Math.max(0, Math.min(1, (y / (float) n - .18f) / .64f));
-                float shade = 1 - .14f * edge * Math.max(0, ny);
-                int cr = (int) ((212 - 42 * t) * shade * (1 - rim) + 255 * rim);
-                int cg = (int) ((168 - 44 * t) * shade * (1 - rim) + 234 * rim);
-                int cb = (int) ((137 - 42 * t) * shade * (1 - rim) + 214 * rim);
-                int a = (int) (255 * Math.min(1, m[i] * (.95f + .5f * rim)));
-                out[i] = a << 24 | cr << 16 | cg << 8 | cb;
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                int i = 2 * y * m + 2 * x;
+                float a = pa[i] + pa[i + 1] + pa[i + m] + pa[i + m + 1];
+                if (a < .01f) continue;
+                int r = Math.min(255, (int) ((pr[i] + pr[i + 1] + pr[i + m] + pr[i + m + 1]) / a));
+                int g = Math.min(255, (int) ((pg[i] + pg[i + 1] + pg[i + m] + pg[i + m + 1]) / a));
+                int b = Math.min(255, (int) ((pb[i] + pb[i + 1] + pb[i + m] + pb[i + m + 1]) / a));
+                float u = Math.abs(2f * x + 1 - n) / n, v = Math.abs(2f * y + 1 - n) / n;
+                float edge = (float) Math.pow(Math.pow(u, 4.6) + Math.pow(v, 4.6), 1 / 4.6);
+                a *= Math.max(0, Math.min(1, (.965f - edge) * n / 2 + .5f));
+                out[y * n + x] = Math.min(255, (int) (a * 63.75f)) << 24 | r << 16 | g << 8 | b;
             }
         return out;
+    }
+
+    /** The app's one-colour layer as a mask, or null when it is empty or just a filled block. */
+    public static float[] mono(int[] px) {
+        float[] m = new float[px.length];
+        int on = 0;
+        for (int i = 0; i < px.length; i++) { m[i] = (px[i] >>> 24) / 255f; if (m[i] > .5f) on++; }
+        return on > .02f * px.length && on < .6f * px.length ? m : null;
+    }
+
+    /** The icon's own foreground layer, when it holds a free symbol; else null. */
+    public static float[] foreground(int[] px, int n) {
+        int on = 0, edge = n / 40;
+        for (int i = 0; i < n * n; i++) {
+            if ((px[i] >>> 24) <= 128) continue;
+            if (i % n < edge || i % n >= n - edge || i / n < edge || i / n >= n - edge) return null;
+            on++;
+        }
+        return on > .03f * n * n && on < .5f * n * n ? split(px, n) : null;
+    }
+
+    /** style 0: split the art; 1: split the middle only; 2: plain shape. */
+    public static int[] icon(int[] px, int m, int style) {
+        float[] mask;
+        if (style == 2) {
+            mask = new float[px.length];
+            for (int i = 0; i < px.length; i++) mask[i] = (px[i] >>> 24) / 255f;
+        } else mask = split(style == 1 ? zoom(px, m, .68f) : px, m);
+        return bevel(fit(mask, m), m);
+    }
+
+    /** Rim light and edge shading of the glass tile, fitted to pixel readings of the reference. */
+    public static int[] frame(int w, int ht, float k, float s) {
+        float c = .3f * k;
+        float[][] corner = {{w - k, 0, w - c, 0, w, c, w, k}, {w, ht - k, w, ht - c, w - c, ht, w - k, ht},
+                {k, ht, c, ht, 0, ht - c, 0, ht - k}, {0, k, 0, c, c, 0, k, 0}};
+        float[] px = new float[100], py = new float[100];
+        for (int q = 0; q < 4; q++)
+            for (int j = 0; j < 25; j++) {
+                float t = j / 24f, u = 1 - t;
+                float[] p = corner[q];
+                px[q * 25 + j] = u * u * u * p[0] + 3 * u * u * t * p[2] + 3 * u * t * t * p[4] + t * t * t * p[6];
+                py[q * 25 + j] = u * u * u * p[1] + 3 * u * u * t * p[3] + 3 * u * t * t * p[5] + t * t * t * p[7];
+            }
+        int[] out = new int[w * ht];
+        for (int y = 0; y < ht; y++)
+            for (int x = 0; x < w; x++) {
+                if (x > k && x < w - k && y > 17 * s && y < ht - 17 * s) continue;
+                float X = x + .5f, Y = y + .5f, best = 1e9f, qx = 0, qy = 0;
+                boolean in = true;
+                for (int i = 0; i < 100; i++) {
+                    float ax = px[i], ay = py[i], bx = px[(i + 1) % 100] - ax, by = py[(i + 1) % 100] - ay;
+                    float len = bx * bx + by * by;
+                    if (len < 1e-6f) continue;
+                    if (bx * (Y - ay) - by * (X - ax) < 0) in = false;
+                    float t = Math.max(0, Math.min(1, ((X - ax) * bx + (Y - ay) * by) / len));
+                    float dx = ax + bx * t - X, dy = ay + by * t - Y, dd = dx * dx + dy * dy;
+                    if (dd < best) { best = dd; qx = dx; qy = dy; }
+                }
+                float d = (float) Math.sqrt(best), cover = Math.max(0, Math.min(1, (in ? d : -d) + .5f));
+                if (cover == 0 || d > 16 * s) continue;
+                float nx = qx / (d + 1e-6f), ny = qy / (d + 1e-6f);
+                float side = nx * nx, top = ny < 0 ? ny * ny : 0, low = ny > 0 ? ny * ny : 0;
+                float g1 = Math.max(0, (-nx - ny) * .707f), g2 = Math.max(0, (nx + ny) * .707f);
+                float glint = g1 * g1 * g1 * g1 + .8f * g2 * g2 * g2 * g2, band = (d - 3 * s) / s;
+                float light = top * .18f * (float) Math.exp(-d / (3.4f * s)) + low * .12f * (float) Math.exp(-d / (3f * s))
+                        + side * .07f * (float) Math.exp(-band * band) + glint * .4f * (float) Math.exp(-d / (1.8f * s));
+                float dark = side * .6f * (1 - smooth(s, 2.6f * s, d)) + .14f * (1 - smooth(0, 1.6f * s, d));
+                light = Math.min(1, light);
+                float a = light + dark * (1 - light);
+                if (a <= .002f) continue;
+                int r = (int) ((28 * dark * (1 - light) + 255 * light) / a);
+                int g = (int) ((6 * dark * (1 - light) + 222 * light) / a);
+                int b = (int) (198 * light / a);
+                out[y * w + x] = (int) (255 * a * cover) << 24 | r << 16 | g << 8 | b;
+            }
+        return out;
+    }
+
+    private static float noise(float x, float y) {
+        int X = (int) Math.floor(x), Y = (int) Math.floor(y);
+        float fx = x - X, fy = y - Y;
+        fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+        return (hash(X, Y) * (1 - fx) + hash(X + 1, Y) * fx) * (1 - fy) + (hash(X, Y + 1) * (1 - fx) + hash(X + 1, Y + 1) * fx) * fy;
+    }
+    private static float hash(int x, int y) {
+        int h = x * 374761393 + y * 668265263;
+        h = (h ^ (h >>> 13)) * 1274126177;
+        return ((h ^ (h >>> 16)) & 0xffff) / 65535f;
+    }
+    private static void blot(int[] o, int w, int h, float cx, float cy, float rx, float ry, float angle) {
+        float ca = (float) Math.cos(angle), sa = (float) Math.sin(angle);
+        for (int y = Math.max(0, (int) (cy - rx - 1)); y < Math.min(h, cy + rx + 1); y++)
+            for (int x = Math.max(0, (int) (cx - rx - 1)); x < Math.min(w, cx + rx + 1); x++) {
+                float u = ((x - cx) * ca + (y - cy) * sa) / rx, v = (-(x - cx) * sa + (y - cy) * ca) / ry;
+                float a = Math.min(1, (1 - (float) Math.sqrt(u * u + v * v)) * ry);
+                if (a <= 0) continue;
+                int p = o[y * w + x];
+                o[y * w + x] = 0xff000000 | (int) ((p >> 16 & 255) * (1 - a) + 30 * a) << 16
+                        | (int) ((p >> 8 & 255) * (1 - a) + 22 * a) << 8 | (int) ((p & 255) * (1 - a) + 14 * a);
+            }
+    }
+    private static void branch(int[] o, int w, int h, java.util.Random r, float x, float y, float angle, float len, float thick) {
+        float x2 = x + (float) Math.cos(angle) * len, y2 = y + (float) Math.sin(angle) * len;
+        blot(o, w, h, (x + x2) / 2, (y + y2) / 2, len * .62f, thick, angle);
+        if (thick > w * .0035f) {
+            branch(o, w, h, r, x2, y2, angle - .25f - r.nextFloat() * .55f, len * .76f, thick * .64f);
+            branch(o, w, h, r, x2, y2, angle + .25f + r.nextFloat() * .55f, len * .76f, thick * .64f);
+        }
+        if (thick < w * .012f)
+            for (int i = 0; i < 26; i++)
+                blot(o, w, h, x2 + (float) r.nextGaussian() * w * .026f, y2 + (float) r.nextGaussian() * w * .022f,
+                        w * (.006f + .008f * r.nextFloat()), w * (.0032f + .003f * r.nextFloat()), r.nextFloat() * 3.1f);
+    }
+
+    /** Dusk sky with soft clouds, film grain and a tree, like the reference. */
+    public static int[] wallpaper(int w, int h) {
+        float[][] sky = {{0, 147, 112, 93}, {.35f, 172, 130, 110}, {.62f, 204, 156, 132}, {.82f, 176, 126, 102}, {1, 104, 70, 52}};
+        int[] o = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            float t = y / (float) h;
+            int j = 1;
+            while (j < 4 && t > sky[j][0]) j++;
+            float f = (t - sky[j - 1][0]) / (sky[j][0] - sky[j - 1][0]);
+            for (int x = 0; x < w; x++) {
+                float u = x / (float) w * 3, v = y / (float) w * 7;
+                float n = noise(u, v) * .5f + noise(u * 2.1f, v * 2.1f) * .27f + noise(u * 4.3f, v * 4.3f) * .15f + noise(u * 9, v * 9) * .08f;
+                float cloud = smooth(.46f, .78f, n) * .75f * (1 - smooth(.7f, .95f, t)), grain = (hash(x, y) - .5f) * 8;
+                int[] c = new int[3];
+                for (int k = 0; k < 3; k++) {
+                    float base = sky[j - 1][k + 1] + (sky[j][k + 1] - sky[j - 1][k + 1]) * f;
+                    float tone = base + ((k == 0 ? 232 : k == 1 ? 198 : 176) - base) * cloud + grain;
+                    c[k] = Math.max(0, Math.min(255, (int) tone));
+                }
+                o[y * w + x] = 0xff000000 | c[0] << 16 | c[1] << 8 | c[2];
+            }
+        }
+        java.util.Random r = new java.util.Random(11);
+        branch(o, w, h, r, w * 1.04f, h * .98f, -2.15f, w * .2f, w * .022f);
+        branch(o, w, h, r, w * 1.05f, h * .74f, -2.75f, w * .12f, w * .012f);
+        branch(o, w, h, r, -w * .05f, h * 1.02f, -.75f, w * .12f, w * .014f);
+        return o;
     }
 }
