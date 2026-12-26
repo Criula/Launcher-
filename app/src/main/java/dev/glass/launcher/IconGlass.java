@@ -55,8 +55,10 @@ public final class IconGlass {
         int[] box = box(solid, n);
         boolean plate = box[0] >= .72f * box[1] * box[2] && box[0] >= .25f * n * n;
         float[] out = plate ? segment(lab, solid, n, 0) : alpha;   // a free-standing logo is already a symbol
+        descatter(out, n);
         denoise(out, n);
         despeckle(out, n);
+        thicken(out, n);
         if (sum(out) < .012f * n * n) out = otsu(lab[0], solid);
         return out;
     }
@@ -109,9 +111,14 @@ public final class IconGlass {
             d[i] = from[i] == i && t < 14 ? 0 : t;
             max = Math.max(max, d[i]);
         }
+        int[] hist = new int[256];
+        int count = 0, seen = 0, top = 0;
+        for (int i = 0; i < n * n; i++) if (region[i] && d[i] > 3) { hist[Math.min(255, (int) d[i])]++; count++; }
+        while (top < 255 && seen < .97f * count) seen += hist[top++];
+        float lo = Math.max(4, Math.min(8, top * .3f)), hi = Math.max(10, Math.min(22, top * .7f));
         float[] out = new float[n * n];
         for (int i = 0; i < n * n; i++)
-            out[i] = smooth(8, 22, d[i]) * (.5f + .5f * Math.min(1, d[i] / (.85f * max)));
+            out[i] = smooth(lo, hi, d[i]) * (.5f + .5f * Math.min(1, d[i] / (.85f * max)));
         // a plate drawn inside the icon (box within a box): look inside it for the real symbol
         boolean[] mark = new boolean[n * n];
         for (int i = 0; i < n * n; i++) mark[i] = out[i] > .35f;
@@ -181,6 +188,104 @@ public final class IconGlass {
         }
         if (keep > .97f * all || keep < .4f * all) return;
         for (int i = 0; i < n * n; i++) if (dense[i] > .19f) m[i] = 0;
+    }
+
+    /** Art scattered with sparkles: a morphological opening removes the dots and keeps the strokes. */
+    private static void descatter(float[] m, int n) {
+        boolean[] on = new boolean[n * n];
+        for (int i = 0; i < n * n; i++) on[i] = m[i] > .3f;
+        int tiny = 0;
+        for (int[] p : parts(on, n)) if (p.length < n * n * .0006f) tiny++;
+        boolean[] gaps = new boolean[n * n];
+        for (int i = 0; i < n * n; i++) gaps[i] = !on[i];
+        for (int[] p : parts(gaps, n)) if (p.length < n * n * .0006f) tiny++;
+        if (tiny < 40) return;
+        int r = Math.max(2, n / 48);
+        boolean[] core = erode(on, n, r), off = new boolean[n * n];
+        for (int i = 0; i < n * n; i++) off[i] = !core[i];
+        boolean[] far = erode(off, n, r + 1);
+        for (int i = 0; i < n * n; i++) if (far[i]) m[i] = 0;
+    }
+
+    /** Refraction mesh: x, y, then how far outward to sample from, for rings from the rim inward. */
+    public static float[] lens(int w, int h, float k) {
+        float c = .3f * k;
+        float[][] q = {{w - k, 0, w - c, 0, w, c, w, k}, {w, h - k, w, h - c, w - c, h, w - k, h},
+                {k, h, c, h, 0, h - c, 0, h - k}, {0, k, 0, c, c, 0, k, 0}};
+        float[] bx = new float[100], by = new float[100];
+        for (int e = 0; e < 4; e++)
+            for (int j = 0; j < 25; j++) {
+                float t = j / 24f, u = 1 - t;
+                bx[e * 25 + j] = u * u * u * q[e][0] + 3 * u * u * t * q[e][2] + 3 * u * t * t * q[e][4] + t * t * t * q[e][6];
+                by[e * 25 + j] = u * u * u * q[e][1] + 3 * u * u * t * q[e][3] + 3 * u * t * t * q[e][5] + t * t * t * q[e][7];
+            }
+        float min = Math.min(260, Math.min(w, h));
+        float[] inset = {0, .025f, .055f, .095f, .15f, .22f}, o = new float[601 * 4];
+        for (int r = 0; r < 6; r++)
+            for (int i = 0; i < 100; i++) {
+                float d = inset[r] * min, tx = bx[(i + 1) % 100] - bx[(i + 99) % 100], ty = by[(i + 1) % 100] - by[(i + 99) % 100];
+                float len = (float) Math.sqrt(tx * tx + ty * ty) + 1e-6f, fall = Math.max(0, 1 - d / (.22f * min)), push = .44f * min * fall * fall;
+                int a = (r * 100 + i) * 4;
+                o[a] = w / 2f + (bx[i] - w / 2f) * (w - 2 * d) / w;
+                o[a + 1] = h / 2f + (by[i] - h / 2f) * (h - 2 * d) / h;
+                o[a + 2] = ty / len * push;
+                o[a + 3] = -tx / len * push;
+            }
+        o[2400] = w / 2f;
+        o[2401] = h / 2f;
+        return o;
+    }
+    public static short[] triangles() {
+        short[] t = new short[3300];
+        int a = 0;
+        for (int r = 0; r < 6; r++)
+            for (int i = 0; i < 100; i++) {
+                int p = r * 100 + i, p1 = r * 100 + (i + 1) % 100;
+                if (r == 5) { t[a++] = (short) p; t[a++] = (short) p1; t[a++] = 600; continue; }
+                for (int v : new int[]{p, p1, p + 100, p1, p1 + 100, p + 100}) t[a++] = (short) v;
+            }
+        return t;
+    }
+
+    /** Hairline drawings are fattened so they can carry a glass edge. */
+    private static void thicken(float[] m, int n) {
+        int on = 0, edge = 0;
+        for (int i = n; i < n * n - n; i++)
+            if (m[i] > .3f) { on++; if (m[i - 1] <= .3f || m[i + 1] <= .3f || m[i - n] <= .3f || m[i + n] <= .3f) edge++; }
+        if (on == 0 || edge < .26f * on) return;
+        for (int pass = 0; pass < n / 150 + 1; pass++) {
+            float[] src = m.clone();
+            for (int i = n; i < n * n - n; i++)
+                m[i] = Math.max(src[i], Math.max(Math.max(src[i - 1], src[i + 1]), Math.max(src[i - n], src[i + n])));
+        }
+    }
+
+    /** A night sky with fireworks: fine bright streaks that show the glass bending light. */
+    public static int[] fireworks(int w, int h) {
+        int[] o = new int[w * h];
+        java.util.Arrays.fill(o, 0xff070505);
+        java.util.Random r = new java.util.Random(5);
+        float[][] bursts = {{.5f, .2f, .62f}, {.72f, .46f, .5f}, {.2f, .55f, .55f}, {.55f, .8f, .6f}, {.1f, .12f, .4f}, {.95f, .93f, .5f}};
+        for (float[] b : bursts) {
+            boolean cool = r.nextFloat() < .3f;
+            for (int ray = 0; ray < 70; ray++) {
+                double a = r.nextDouble() * 6.283;
+                float len = w * b[2] * (.55f + .45f * r.nextFloat());
+                for (float t = .12f; t < 1; t += .9f / len) {
+                    int x = (int) (w * b[0] + Math.cos(a) * len * t), y = (int) (h * b[1] + Math.sin(a) * len * t + .22f * len * t * t);
+                    if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) continue;
+                    float glow = (1 - .5f * t) * (r.nextFloat() < .25f ? 1 : .55f) * (t > .3f ? 1 : t / .3f);
+                    for (int q = 0; q < 4; q++) {
+                        int i = (y + q / 2) * w + x + q % 2, p = o[i];
+                        float k = glow * (q == 0 ? 1 : .4f);
+                        o[i] = 0xff000000 | Math.min(255, (p >> 16 & 255) + (int) ((cool ? 170 : 215) * k)) << 16
+                                | Math.min(255, (p >> 8 & 255) + (int) ((cool ? 195 : 160) * k)) << 8
+                                | Math.min(255, (p & 255) + (int) ((cool ? 230 : 105) * k));
+                    }
+                }
+            }
+        }
+        return o;
     }
 
     private static float[] otsu(float[] l, boolean[] region) {
@@ -411,7 +516,11 @@ public final class IconGlass {
         float[] m = new float[px.length];
         int on = 0;
         for (int i = 0; i < px.length; i++) { m[i] = (px[i] >>> 24) / 255f; if (m[i] > .5f) on++; }
-        return on > .02f * px.length && on < .6f * px.length ? m : null;
+        int w = (int) Math.sqrt(px.length), edge = 0;
+        for (int i = w; i < px.length - w; i++)
+            if (m[i] > .5f && (m[i - 1] <= .5f || m[i + 1] <= .5f || m[i - w] <= .5f || m[i + w] <= .5f)) edge++;
+        // hairline-only layers read as scratches: split the full art instead
+        return on > .02f * px.length && on < .6f * px.length && edge < .22f * on ? m : null;
     }
 
     /** The icon's own foreground layer, when it holds a free symbol; else null. */
@@ -470,8 +579,8 @@ public final class IconGlass {
                 float g1 = Math.max(0, (-nx - ny) * .707f), g2 = Math.max(0, (nx + ny) * .707f);
                 float glint = g1 * g1 * g1 * g1 + .8f * g2 * g2 * g2 * g2, band = (d - 3 * s) / s;
                 float light = top * .18f * (float) Math.exp(-d / (3.4f * s)) + low * .12f * (float) Math.exp(-d / (3f * s))
-                        + side * .07f * (float) Math.exp(-band * band) + glint * .4f * (float) Math.exp(-d / (1.8f * s));
-                float dark = side * .6f * (1 - smooth(s, 2.6f * s, d)) + .14f * (1 - smooth(0, 1.6f * s, d));
+                        + side * .07f * (float) Math.exp(-band * band) + glint * .58f * (float) Math.exp(-d / (2f * s)) + .2f * (float) Math.exp(-d / (1.4f * s));
+                float dark = side * .3f * (1 - smooth(s, 2.6f * s, d)) + .08f * (1 - smooth(0, 1.6f * s, d));
                 light = Math.min(1, light);
                 float a = light + dark * (1 - light);
                 if (a <= .002f) continue;

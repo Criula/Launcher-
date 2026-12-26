@@ -1,6 +1,7 @@
 package dev.glass.launcher
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.text.TextPaint
 import android.text.TextUtils
@@ -20,11 +22,16 @@ import android.view.View
 import android.widget.OverScroller
 import android.widget.Toast
 import java.io.File
+import java.util.Calendar
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.roundToInt
 
-private const val LOOK = 4 // raise when the drawing changes, so cached icons are redrawn
+private const val LOOK = 6 // raise when the drawing changes, so cached icons are redrawn
 
 class MainActivity : Activity() {
     private lateinit var view: GlassView
@@ -56,8 +63,10 @@ class MainActivity : Activity() {
         if (request != 1 || result != RESULT_OK) return
         val uri = data?.data ?: return
         runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        if (view.load(uri)) getPreferences(MODE_PRIVATE).edit().putString("wallpaper", uri.toString()).apply()
-        else Toast.makeText(this, "Couldn't open that image", Toast.LENGTH_SHORT).show()
+        if (view.load(uri)) {
+            view.usePhoto()
+            getPreferences(MODE_PRIVATE).edit().putString("wallpaper", uri.toString()).apply()
+        } else Toast.makeText(this, "Couldn't open that image", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -76,7 +85,14 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     private var soft: Bitmap? = null
     private var rimTile: Bitmap? = null
     private var rimDock: Bitmap? = null
-    private var scroll = 0f
+    private var rimPill: Bitmap? = null
+    private var rimWidget: Bitmap? = null
+    private var offset = 0f // horizontal page position in pixels
+    private var startPage = 0
+    private var flung = false
+    private var lensCache = HashMap<Long, Triple<FloatArray, FloatArray, FloatArray>>()
+    private val triangles = IconGlass.triangles()
+    private var look = context.getSharedPreferences("styles", Context.MODE_PRIVATE).getInt("look", 0)
     private val scroller = OverScroller(context)
     private val worker = Executors.newFixedThreadPool(3)
     private val styles = context.getSharedPreferences("styles", Context.MODE_PRIVATE)
@@ -91,9 +107,11 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         setShadowLayer(4 * dp, 0f, dp, Color.argb(150, 0, 0, 0))
     }
 
-    // Measured from the reference: out = wallpaper * gain + lift
-    private val tileTint = tint(.275f, .157f, .067f, 39f, 30f, 23f)
-    private val dockTint = tint(.55f, .45f, .37f, 42f, 31f, 23f)
+    private val tileTints = listOf(tint(.52f, .4f, .28f, 20f, 12f, 7f), tint(.34f, .23f, .14f, 28f, 18f, 12f))
+    private val dockTints = listOf(tint(.55f, .48f, .4f, 24f, 17f, 11f), tint(.58f, .47f, .38f, 36f, 26f, 19f))
+    private val symbolPaints = listOf(
+        Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = tint(.84f, .9f, .97f, 71f, 90f, 94f) },
+        Paint(Paint.FILTER_BITMAP_FLAG))
 
     private fun tint(r: Float, g: Float, b: Float, lr: Float, lg: Float, lb: Float) = ColorMatrixColorFilter(floatArrayOf(
         r, 0f, 0f, 0f, lr,
@@ -101,21 +119,26 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         0f, 0f, b, 0f, lb,
         0f, 0f, 0f, 1f, 0f))
 
-    // ---- layout
+    // ---- layout: iOS-style pages
     private fun iconSize() = (width / 4f * .68f).toInt()
-    private fun pitch() = width / 4f * 1.12f
+    private fun pitch() = width / 4f * 1.16f
     @Suppress("DEPRECATION")
     private fun topInset() = (rootWindowInsets?.systemWindowInsetTop ?: 0).toFloat()
     @Suppress("DEPRECATION")
     private fun bottomInset() = (rootWindowInsets?.systemWindowInsetBottom ?: 0).toFloat()
-    private fun margin() = topInset() + 20 * dp
+    private fun top() = topInset() + 16 * dp
     private fun dockHeight() = iconSize() + 28 * dp
-    private fun dockTop() = height - bottomInset() - 10 * dp - dockHeight()
+    private fun dockTop() = height - bottomInset() - 8 * dp - dockHeight()
+    private fun pillTop() = dockTop() - 40 * dp
+    private fun rows() = max(1, ((pillTop() - top()) / pitch()).toInt())
+    private fun perPage() = rows() * 4
+    private fun held0() = if (rows() >= 4) 8 else 0 // cells taken by the widgets on page one
+    private fun pages() = max(1, (apps.size + held0() + perPage() - 1) / perPage())
+    private fun limit() = ((pages() - 1) * width).toFloat()
     private fun dockX(j: Int): Float {
         val slot = (width - 20 * dp) / 4f
         return 10 * dp + slot * (j + (4 - dock.size) / 2f) + (slot - iconSize()) / 2f
     }
-    private fun limit() = max(0f, margin() + ((apps.size + 3) / 4) * pitch() - dockTop() + 8 * dp)
 
     // ---- apps
     fun reload() {
@@ -144,11 +167,18 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             val picks = wanted.mapNotNull { intent ->
                 val pkg = runCatching { pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName }.getOrNull()
                 found.firstOrNull { it.target.packageName == pkg }
-            }.distinct()
+            }.toMutableList()
+            // some phones don't answer those questions, so match by package name too
+            for (word in listOf("dialer", "mms", "messag", "chrome", "browser", "camera")) {
+                if (picks.size >= 4) break
+                found.firstOrNull { app -> word in app.target.packageName && picks.none { it.target.packageName == app.target.packageName } }
+                    ?.let { picks.add(it) }
+            }
+            found.filter { it !in picks }.take(max(0, 4 - picks.size)).forEach { picks.add(it) }
             post {
                 dock = picks
                 apps = found.filter { it !in picks }
-                scroll = scroll.coerceIn(0f, limit())
+                offset = offset.coerceIn(0f, limit())
                 invalidate()
             }
         }
@@ -167,6 +197,8 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         return true
     }
 
+    fun usePhoto() { styles.edit().putInt("paper", 0).apply(); prepare() }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = prepare()
 
     private fun prepare() {
@@ -174,7 +206,8 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val smoothPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val p = picked
+        val paper = styles.getInt("paper", 1)
+        val p = if (paper == 0) picked else null
         if (p != null) {
             val s = max(width.toFloat() / p.width, height.toFloat() / p.height)
             val w = p.width * s
@@ -183,13 +216,17 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         } else {
             val w = width / 2
             val h = height / 2
-            val dusk = Bitmap.createBitmap(IconGlass.wallpaper(w, h), w, h, Bitmap.Config.ARGB_8888)
+            val art = if (paper == 2) IconGlass.wallpaper(w, h) else IconGlass.fireworks(w, h)
+            val dusk = Bitmap.createBitmap(art, w, h, Bitmap.Config.ARGB_8888)
             c.drawBitmap(dusk, null, Rect(0, 0, width, height), smoothPaint)
         }
         sharp = bmp
-        soft = blur(Bitmap.createScaledBitmap(bmp, max(1, width / 8), max(1, height / 8), true))
+        soft = blur(Bitmap.createScaledBitmap(bmp, max(1, width / 4), max(1, height / 4), true))
+        lensCache.clear()
         rimTile = null
         rimDock = null
+        rimPill = null
+        rimWidget = null
         invalidate()
     }
 
@@ -199,16 +236,16 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         var a = IntArray(w * h)
         var b = IntArray(w * h)
         src.getPixels(a, 0, w, 0, 0, w, h)
-        repeat(4) { pass ->
+        repeat(2) { pass ->
             for (y in 0 until h) for (x in 0 until w) {
                 var r = 0
                 var g = 0
                 var bl = 0
-                for (k in -2..2) {
+                for (k in -1..1) {
                     val p = if (pass % 2 == 0) a[y * w + (x + k).coerceIn(0, w - 1)] else a[(y + k).coerceIn(0, h - 1) * w + x]
                     r += Color.red(p); g += Color.green(p); bl += Color.blue(p)
                 }
-                b[y * w + x] = Color.rgb(r / 5, g / 5, bl / 5)
+                b[y * w + x] = Color.rgb(r / 3, g / 3, bl / 3)
             }
             val t = a; a = b; b = t
         }
@@ -226,33 +263,27 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         }
     }
 
-    // Draws a glass surface whose top-left is at screen position x, y (the canvas is already moved there)
+    // A glass surface at screen position x, y (the canvas is already moved there), bending what's behind it
     private fun glass(c: Canvas, x: Float, y: Float, w: Int, h: Int, k: Float, filter: ColorMatrixColorFilter, rim: Bitmap) {
         val bg = soft ?: return
-        val wall = sharp ?: return
-        val path = squircle(w.toFloat(), h.toFloat(), k)
         shade.color = Color.BLACK
-        shade.setShadowLayer(9 * dp, 0f, 3 * dp, Color.argb(80, 50, 20, 5))
-        c.drawPath(path, shade)
-        val local = Matrix()
-        local.setScale(width.toFloat() / bg.width, height.toFloat() / bg.height)
-        local.postTranslate(-x, -y)
-        fill.shader = BitmapShader(bg, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { setLocalMatrix(local) }
+        shade.setShadowLayer(9 * dp, 0f, 3 * dp, Color.argb(80, 40, 16, 4))
+        c.drawPath(squircle(w.toFloat(), h.toFloat(), k), shade)
+        val (mesh, verts, texs) = lensCache.getOrPut(w * 100000L + h) {
+            val m = IconGlass.lens(w, h, k)
+            Triple(m, FloatArray(m.size / 2), FloatArray(m.size / 2))
+        }
+        val sx = bg.width / width.toFloat()
+        val sy = bg.height / height.toFloat()
+        for (i in 0 until mesh.size / 4) {
+            verts[2 * i] = mesh[4 * i]
+            verts[2 * i + 1] = mesh[4 * i + 1]
+            texs[2 * i] = (x + mesh[4 * i] + mesh[4 * i + 2]) * sx
+            texs[2 * i + 1] = (y + mesh[4 * i + 1] + mesh[4 * i + 3]) * sy
+        }
+        fill.shader = BitmapShader(bg, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
         fill.colorFilter = filter
-        c.drawPath(path, fill)
-        // thick-glass lip: surroundings squeezed into the edge
-        val lens = Matrix()
-        lens.setTranslate(-x - w / 2f, -y - h / 2f)
-        lens.postScale(1 / 1.22f, 1 / 1.22f)
-        lens.postTranslate(w / 2f, h / 2f)
-        lip.shader = BitmapShader(wall, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { setLocalMatrix(lens) }
-        lip.alpha = 48
-        lip.strokeWidth = 7 * iconSize() / 214f
-        val inset = lip.strokeWidth / 2
-        c.save()
-        c.scale(1 - 2 * inset / w, 1 - 2 * inset / h, w / 2f, h / 2f)
-        c.drawPath(path, lip)
-        c.restore()
+        c.drawVertices(Canvas.VertexMode.TRIANGLES, verts.size, verts, 0, texs, 0, null, 0, triangles, 0, triangles.size, fill)
         c.drawBitmap(rim, 0f, 0f, null)
     }
 
@@ -262,10 +293,10 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         canvas.save()
         canvas.translate(x, y)
         if (app === held) canvas.scale(.92f, .92f, s / 2f, s / 2f)
-        glass(canvas, x, y, s, s, .31f * s, tileTint, rim)
+        glass(canvas, x, y, s, s, .31f * s, tileTints[look], rim)
         val art = app.glyph
         if (art == null || art.width != s) request(app, s)
-        if (art != null) canvas.drawBitmap(art, 0f, 0f, null)
+        if (art != null) canvas.drawBitmap(art, 0f, 0f, symbolPaints[look])
         else {
             initial.textSize = s * .42f
             canvas.drawText(app.label.take(1).uppercase(), s / 2f, s * .65f, initial)
@@ -279,31 +310,125 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         val s = iconSize()
         if (s < 8) return
         val cell = width / 4f
-        val bottom = dockTop()
-
-        canvas.save()
-        canvas.clipRect(0f, 0f, width.toFloat(), bottom - 4 * dp)
+        val per = perPage()
         apps.forEachIndexed { i, app ->
-            val x = (i % 4) * cell + (cell - s) / 2
-            val y = margin() + (i / 4) * pitch() - scroll
-            if (y < height && y + pitch() > 0) {
+            val cellNo = i + held0()
+            val page = (cellNo / per) * width - offset
+            if (page > -width && page < width) {
+                val x = page + (cellNo % 4) * cell + (cell - s) / 2
+                val y = top() + ((cellNo % per) / 4) * pitch()
                 drawIcon(canvas, app, x, y, s)
                 val name = TextUtils.ellipsize(app.label, text, cell - 8 * dp, TextUtils.TruncateAt.END)
-                canvas.drawText(name, 0, name.length, x + s / 2f, y + s + 18 * dp, text)
+                canvas.drawText(name, 0, name.length, x + s / 2f, y + s + 17 * dp, text)
             }
         }
-        canvas.restore()
-
+        if (held0() > 0 && offset < width) widgets(canvas, -offset)
         if (dock.isEmpty()) return
+
+        // search pill, showing page dots while pages move
+        val pw = (92 * dp).toInt()
+        val ph = (30 * dp).toInt()
+        val px = (width - pw) / 2f
+        val pillRim = rimPill?.takeIf { it.width == pw }
+            ?: Bitmap.createBitmap(IconGlass.frame(pw, ph, ph * .5f, s / 214f), pw, ph, Bitmap.Config.ARGB_8888).also { rimPill = it }
+        canvas.save()
+        canvas.translate(px, pillTop())
+        glass(canvas, px, pillTop(), pw, ph, ph * .5f, dockTints[look], pillRim)
+        canvas.restore()
+        val moving = offset % width > 1f
+        if (moving) {
+            val gap = 10 * dp
+            val first = width / 2f - (pages() - 1) * gap / 2
+            val current = (offset / width).roundToInt()
+            for (p in 0 until pages()) {
+                shade.clearShadowLayer()
+                shade.color = if (p == current) Color.WHITE else Color.argb(110, 255, 255, 255)
+                canvas.drawCircle(first + p * gap, pillTop() + ph / 2f, 3 * dp, shade)
+            }
+        } else canvas.drawText("Search", width / 2f, pillTop() + ph / 2f + 4 * dp, text)
+
         val w = (width - 20 * dp).toInt()
         val h = dockHeight().toInt()
         val rim = rimDock?.takeIf { it.width == w && it.height == h }
             ?: Bitmap.createBitmap(IconGlass.frame(w, h, .42f * h, s / 214f), w, h, Bitmap.Config.ARGB_8888).also { rimDock = it }
         canvas.save()
-        canvas.translate(10 * dp, bottom)
-        glass(canvas, 10 * dp, bottom, w, h, .42f * h, dockTint, rim)
+        canvas.translate(10 * dp, dockTop())
+        glass(canvas, 10 * dp, dockTop(), w, h, .42f * h, dockTints[look], rim)
         canvas.restore()
-        dock.forEachIndexed { j, app -> drawIcon(canvas, app, dockX(j), bottom + (dockHeight() - s) / 2f, s) }
+        dock.forEachIndexed { j, app -> drawIcon(canvas, app, dockX(j), dockTop() + (dockHeight() - s) / 2f, s) }
+    }
+
+    // ---- widgets: a clock and this month, from the phone's own time
+    private fun widgetW() = (width / 4f + iconSize()).toInt()
+    private fun widgetH() = (pitch() + iconSize()).toInt()
+    private fun widgetX(n: Int) = (width / 4f - iconSize()) / 2f + n * width / 2f
+
+    private fun widgets(c: Canvas, shift: Float) {
+        val w = widgetW()
+        val h = widgetH()
+        val k = .2f * w
+        val rim = rimWidget?.takeIf { it.width == w && it.height == h }
+            ?: Bitmap.createBitmap(IconGlass.frame(w, h, k, iconSize() / 214f), w, h, Bitmap.Config.ARGB_8888).also { rimWidget = it }
+        val now = Calendar.getInstance()
+        val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(250, 243, 232); textAlign = Paint.Align.CENTER; strokeCap = Paint.Cap.ROUND
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        for (n in 0..1) {
+            val x = widgetX(n) + shift
+            c.save()
+            c.translate(x, top())
+            glass(c, x, top(), w, h, k, tileTints[look], rim)
+            if (n == 0) clockFace(c, w / 2f, h / 2f, w * .43f, now, ink) else month(c, w, h, now, ink)
+            c.restore()
+            ink.color = Color.rgb(250, 243, 232)
+            c.drawText(if (n == 0) "Clock" else "Calendar", x + w / 2f, top() + h + 17 * dp, text)
+        }
+        postInvalidateDelayed(60000 - System.currentTimeMillis() % 60000)
+    }
+
+    private fun clockFace(c: Canvas, cx: Float, cy: Float, r: Float, now: Calendar, ink: Paint) {
+        fun spoke(turn: Float, from: Float, to: Float, width: Float) {
+            val a = turn * 2 * Math.PI - Math.PI / 2
+            ink.strokeWidth = width
+            c.drawLine(cx + (cos(a) * from).toFloat(), cy + (sin(a) * from).toFloat(),
+                cx + (cos(a) * to).toFloat(), cy + (sin(a) * to).toFloat(), ink)
+        }
+        for (i in 0 until 48) spoke(i / 48f, if (i % 4 == 0) r * .82f else r * .9f, r, 1.4f * dp)
+        ink.textSize = r * .24f
+        for ((i, t) in listOf("12", "3", "6", "9").withIndex()) {
+            val a = i * Math.PI / 2 - Math.PI / 2
+            c.drawText(t, cx + (cos(a) * r * .63f).toFloat(), cy + (sin(a) * r * .63f).toFloat() + r * .085f, ink)
+        }
+        val m = now.get(Calendar.MINUTE) / 60f
+        spoke((now.get(Calendar.HOUR) + m) / 12f, 0f, r * .5f, 5 * dp)
+        spoke(m, 0f, r * .78f, 3.5f * dp)
+        c.drawCircle(cx, cy, 4 * dp, ink)
+    }
+
+    private fun month(c: Canvas, w: Int, h: Int, now: Calendar, ink: Paint) {
+        val pad = w * .09f
+        val col = (w - 2 * pad) / 7f
+        val row = (h - 2 * pad) / 8f
+        ink.textSize = row * .62f
+        ink.textAlign = Paint.Align.LEFT
+        c.drawText(now.getDisplayName(Calendar.MONTH, Calendar.LONG, Locale.getDefault())?.uppercase() ?: "", pad, pad + row * .7f, ink)
+        ink.textAlign = Paint.Align.CENTER
+        "MTWTFSS".forEachIndexed { i, d -> c.drawText(d.toString(), pad + col * (i + .5f), pad + row * 1.8f, ink) }
+        val first = (now.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
+        val lead = (first.get(Calendar.DAY_OF_WEEK) + 5) % 7
+        val today = now.get(Calendar.DAY_OF_MONTH)
+        for (day in 1..now.getActualMaximum(Calendar.DAY_OF_MONTH)) {
+            val cell = lead + day - 1
+            val x = pad + col * (cell % 7 + .5f)
+            val y = pad + row * (cell / 7 + 2.9f)
+            ink.color = Color.rgb(250, 243, 232)
+            if (day == today) {
+                c.drawCircle(x, y - row * .22f, row * .48f, ink)
+                ink.color = Color.rgb(40, 24, 14)
+            }
+            c.drawText(day.toString(), x, y, ink)
+        }
     }
 
     // ---- icons: style 0 uses the best layer Android offers, 1 reads the middle only, 2 is the plain shape
@@ -365,13 +490,29 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
 
     // ---- touch
     private fun appAt(x: Float, y: Float): App? {
-        if (y >= dockTop()) {
-            val s = iconSize()
-            return dock.indices.firstOrNull { x >= dockX(it) && x <= dockX(it) + s }?.let { dock[it] }
-        }
-        val row = (y + scroll - margin()) / pitch()
-        if (row < 0) return null
-        return apps.getOrNull(row.toInt() * 4 + (x / (width / 4f)).toInt().coerceIn(0, 3))
+        val s = iconSize()
+        if (y >= dockTop()) return dock.indices.firstOrNull { x >= dockX(it) && x <= dockX(it) + s }?.let { dock[it] }
+        if (y < top() || y >= top() + rows() * pitch()) return null
+        val page = ((x + offset) / width).toInt()
+        val col = ((x + offset - page * width) / (width / 4f)).toInt().coerceIn(0, 3)
+        return apps.getOrNull(page * perPage() + ((y - top()) / pitch()).toInt() * 4 + col - held0())
+    }
+
+    private fun settle(page: Int) {
+        val target = page.coerceIn(0, pages() - 1) * width
+        scroller.startScroll(offset.toInt(), 0, target - offset.toInt(), 0, 280)
+        postInvalidateOnAnimation()
+    }
+
+    private fun menu() {
+        AlertDialog.Builder(context)
+            .setItems(arrayOf("Choose a photo", "Wallpaper: fireworks", "Wallpaper: dusk", "Look: amber", "Look: brown")) { _, which ->
+                when (which) {
+                    0 -> onPick()
+                    1, 2 -> { styles.edit().putInt("paper", which).apply(); prepare() }
+                    else -> { look = which - 3; styles.edit().putInt("look", look).apply(); invalidate() }
+                }
+            }.show()
     }
 
     private fun cycleStyle(app: App) {
@@ -395,18 +536,31 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
-            scroller.forceFinished(true); held = appAt(e.x, e.y); invalidate(); return true
+            scroller.forceFinished(true); flung = false; startPage = (offset / max(1, width)).roundToInt()
+            held = appAt(e.x, e.y); invalidate(); return true
         }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
-            held = null; scroll = (scroll + distanceY).coerceIn(0f, limit()); invalidate(); return true
+            held = null; offset = (offset + distanceX).coerceIn(0f, limit()); invalidate(); return true
         }
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-            scroller.fling(0, scroll.toInt(), 0, -velocityY.toInt(), 0, 0, 0, limit().toInt()); postInvalidateOnAnimation(); return true
+            flung = true; settle(startPage + if (velocityX < 0) 1 else -1); return true
         }
-        override fun onSingleTapUp(e: MotionEvent): Boolean { appAt(e.x, e.y)?.let { launch(it) }; return true }
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val app = appAt(e.x, e.y)
+            if (app != null) launch(app)
+            else if (held0() > 0 && offset < 1 && e.y >= top() && e.y < top() + widgetH()) {
+                val open = if (e.x < width / 2f) Intent(AlarmClock.ACTION_SHOW_ALARMS)
+                else Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)
+                val clock = if (e.x < width / 2f) (apps + dock).firstOrNull { "clock" in it.target.packageName } else null
+                if (clock != null) launch(clock) else runCatching { context.startActivity(open) }
+            }
+            else if (e.y >= pillTop() && e.y < dockTop() && e.x > width / 2f - 50 * dp && e.x < width / 2f + 50 * dp)
+                runCatching { context.startActivity(Intent(Intent.ACTION_WEB_SEARCH).putExtra("query", "")) }
+            return true
+        }
         override fun onLongPress(e: MotionEvent) {
             val app = appAt(e.x, e.y)
-            if (app != null) cycleStyle(app) else onPick()
+            if (app != null) cycleStyle(app) else menu()
         }
     })
 
@@ -414,12 +568,13 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         val handled = gestures.onTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             held = null
+            if (!flung && width > 0) settle((offset / width).roundToInt())
             invalidate()
         }
         return handled
     }
 
     override fun computeScroll() {
-        if (scroller.computeScrollOffset()) { scroll = scroller.currY.toFloat(); postInvalidateOnAnimation() }
+        if (scroller.computeScrollOffset()) { offset = scroller.currX.toFloat(); postInvalidateOnAnimation() }
     }
 }
