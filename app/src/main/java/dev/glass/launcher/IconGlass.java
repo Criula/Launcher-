@@ -28,7 +28,7 @@ public final class IconGlass {
         for (int y = 0; y < n; y++)
             for (int x = 0; x < n; x++) {
                 float u = n * (1 - part) / 2 + x * part, v = n * (1 - part) / 2 + y * part;
-                int x0 = (int) u, y0 = (int) v, x1 = Math.min(n - 1, x0 + 1), y1 = Math.min(n - 1, y0 + 1);
+                int x0 = Math.max(0, Math.min(n - 1, (int) u)), y0 = Math.max(0, Math.min(n - 1, (int) v)), x1 = Math.min(n - 1, x0 + 1), y1 = Math.min(n - 1, y0 + 1);
                 float fx = u - x0, fy = v - y0;
                 for (int s = 0; s < 32; s += 8) {
                     float top = (px[y0 * n + x0] >>> s & 255) * (1 - fx) + (px[y0 * n + x1] >>> s & 255) * fx;
@@ -37,6 +37,30 @@ public final class IconGlass {
                 }
             }
         return o;
+    }
+
+    /** A photo or painting: opaque to the edges, with no smooth background around it. */
+    static boolean picture(int[] px, int n) {
+        float[] shade = new float[n * n];
+        boolean[] rim = new boolean[n * n];
+        int edge = n / 16, all = 0, fits = 0;
+        for (int i = 0; i < n * n; i++) {
+            shade[i] = shadeOf(px[i]);
+            boolean border = i % n < edge || i % n >= n - edge || i / n < edge || i / n >= n - edge;
+            if (border) { all++; rim[i] = (px[i] >>> 24) > 128; }
+        }
+        double[] p = backdrop(shade, rim, n);
+        int solid = 0;
+        for (int i = 0; i < n * n; i++)
+            if (rim[i]) { solid++; if (Math.abs(shade[i] - p[0] - p[1] * (i % n) / n - p[2] * (i / n) / n) < .09) fits++; }
+        if (solid <= .85f * all || fits >= .78f * solid) return false;
+        boolean[] odd = new boolean[n * n];
+        for (int i = 0; i < n * n; i++)
+            odd[i] = Math.abs(shade[i] - p[0] - p[1] * (i % n) / n - p[2] * (i / n) / n) > .2;
+        int on = 0, ragged = 0;
+        for (int i = n; i < n * n - n; i++)
+            if (odd[i]) { on++; if (!odd[i - 1] || !odd[i + 1] || !odd[i - n] || !odd[i + n]) ragged++; }
+        return ragged < .06f * on;   // sparkle art has ragged edges; it is cleaned up, not treated as a photo
     }
 
     public static float[] split(int[] px, int n) {
@@ -53,10 +77,16 @@ public final class IconGlass {
         }
         boolean[] solid = fill(inside, n);
         int[] box = box(solid, n);
+        if (picture(px, n)) {
+            float[] tone = new float[n * n];
+            for (int i = 0; i < n * n; i++) tone[i] = inside[i] ? .31f + .69f * smooth(10, 92, lab[0][i]) : 0;
+            return tone;
+        }
         boolean plate = box[0] >= .72f * box[1] * box[2] && box[0] >= .25f * n * n;
         float[] out = plate ? segment(lab, solid, n, 0) : alpha;   // a free-standing logo is already a symbol
         descatter(out, n);
         denoise(out, n);
+        if (n > 250) { tidy(out, n); tidy(out, n); }
         despeckle(out, n);
         thicken(out, n);
         if (sum(out) < .012f * n * n) out = otsu(lab[0], solid);
@@ -111,6 +141,18 @@ public final class IconGlass {
             d[i] = from[i] == i && t < 14 ? 0 : t;
             max = Math.max(max, d[i]);
         }
+        float lighter = 0, darker = 0;
+        for (int i = 0; i < n * n; i++)
+            if (region[i] && d[i] > 25) { if (lab[0][i] > plane[0][0] + plane[0][1] * (i % n) / n + plane[0][2] * (i / n) / n) lighter++; else darker++; }
+        if (lighter > 3 * darker)
+            for (int i = 0; i < n * n; i++) {
+                double under = plane[0][0] + plane[0][1] * (i % n) / n + plane[0][2] * (i / n) / n - lab[0][i];
+                if (region[i] && under > 0 && d[i] < 38) d[i] = 0;
+            }
+        int strong = 0;
+        for (int i = 0; i < n * n; i++) if (region[i] && d[i] > 40) strong++;
+        if (strong > .04f * area)
+            for (int i = 0; i < n * n; i++) if (d[i] < 11) d[i] = 0;
         int[] hist = new int[256];
         int count = 0, seen = 0, top = 0;
         for (int i = 0; i < n * n; i++) if (region[i] && d[i] > 3) { hist[Math.min(255, (int) d[i])]++; count++; }
@@ -124,7 +166,8 @@ public final class IconGlass {
         for (int i = 0; i < n * n; i++) mark[i] = out[i] > .35f;
         boolean[] solid = largest(fill(mark, n), n);
         int[] box = box(solid, n);
-        if (depth < 2 && box[0] > .87f * box[1] * box[2] && Math.abs(box[1] - box[2]) < .12f * box[1] && thick(mark, solid, n) && box[1] > .38f * n && box[2] > .38f * n) {
+        float share = box[0] / (float) area;
+        if (depth < 2 && share > (depth == 0 ? .25f : .55f) && share < .9f && box[0] > .87f * box[1] * box[2] && Math.abs(box[1] - box[2]) < .12f * box[1] && thick(mark, solid, n) && box[1] > .38f * n && box[2] > .38f * n) {
             float[] in = segment(lab, erode(solid, n, Math.max(3, n / 60)), n, depth + 1);
             if (sum(in) > .025f * box[0]) return in;
         }
@@ -200,11 +243,34 @@ public final class IconGlass {
         for (int i = 0; i < n * n; i++) gaps[i] = !on[i];
         for (int[] p : parts(gaps, n)) if (p.length < n * n * .0006f) tiny++;
         if (tiny < 40) return;
-        int r = Math.max(2, n / 48);
-        boolean[] core = erode(on, n, r), off = new boolean[n * n];
-        for (int i = 0; i < n * n; i++) off[i] = !core[i];
-        boolean[] far = erode(off, n, r + 1);
-        for (int i = 0; i < n * n; i++) if (far[i]) m[i] = 0;
+        int r = Math.max(2, n / 32);
+        boolean[] keep = erode(on, n, r);
+        int margin = n / 6, solid = 0;
+        for (int[] part : parts(keep, n)) {          // cores reaching the edge are the decoration
+            boolean off = false;
+            for (int p : part) off |= p % n < margin || p % n >= n - margin || p / n < margin || p / n >= n - margin;
+            if (off) for (int p : part) keep[p] = false; else solid += part.length;
+        }
+        if (solid < n * n / 200) return;             // nothing central and solid: leave the art alone
+        for (int step = 0; step < 2 * r; step++) {
+            boolean[] grown = keep.clone();
+            for (int i = n; i < n * n - n; i++)
+                if (!keep[i] && on[i] && (keep[i - 1] || keep[i + 1] || keep[i - n] || keep[i + n])) grown[i] = true;
+            keep = grown;
+        }
+        for (int i = 0; i < n * n; i++) if (on[i] && !keep[i]) m[i] = 0;
+    }
+
+    /** Median of each 3x3 block: evens out ragged edges without softening them. */
+    private static void tidy(float[] m, int n) {
+        float[] src = m.clone(), v = new float[9];
+        for (int y = 1; y < n - 1; y++)
+            for (int x = 1; x < n - 1; x++) {
+                int k = 0;
+                for (int b = -n; b <= n; b += n) for (int a = -1; a <= 1; a++) v[k++] = src[y * n + x + b + a];
+                java.util.Arrays.sort(v);
+                m[y * n + x] = v[4];
+            }
     }
 
     /** Refraction mesh: x, y, then how far outward to sample from, for rings from the rim inward. */
@@ -285,6 +351,160 @@ public final class IconGlass {
                 }
             }
         }
+        return o;
+    }
+
+    // ---- flat tinted icons: the artwork stays, each colour becomes a shade of the tint
+
+    /** 256 shades of one hue, dark to light, evenly spaced to the eye (OKLab). strength 0 is grey. */
+    public static int[] ramp(float hue, float strength) {
+        int[] lut = new int[256];
+        double h = Math.toRadians(hue);
+        for (int i = 0; i < 256; i++) {
+            double t = i / 255.0, light = .16 + .81 * t, d = (t - .58) / .62;
+            double chroma = strength * .16 * Math.max(0, 1 - d * d), a = chroma * Math.cos(h), b = chroma * Math.sin(h);
+            double l = Math.pow(light + .3963377774 * a + .2158037573 * b, 3);
+            double m = Math.pow(light - .1055613458 * a - .0638541728 * b, 3);
+            double q = Math.pow(light - .0894841775 * a - 1.291485548 * b, 3);
+            lut[i] = 0xff000000 | srgb(4.0767416621 * l - 3.3077115913 * m + .2309699292 * q) << 16
+                    | srgb(-1.2684380046 * l + 2.6097574011 * m - .3413193965 * q) << 8
+                    | srgb(-.0041960863 * l - .7034186147 * m + 1.707614701 * q);
+        }
+        return lut;
+    }
+    private static int srgb(double v) {
+        v = v <= .0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - .055;
+        return (int) Math.round(255 * Math.max(0, Math.min(1, v)));
+    }
+    private static float luma(int c) { return (.2126f * (c >> 16 & 255) + .7152f * (c >> 8 & 255) + .0722f * (c & 255)) / 255f; }
+
+    /** A colour's place on the shade ladder: its brightness, warm hues a touch lighter than cool ones. */
+    static float shadeOf(int c) {
+        int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255, hi = Math.max(r, Math.max(g, b)), lo = Math.min(r, Math.min(g, b));
+        float y = luma(c);
+        if (hi == lo) return y;
+        float span = hi - lo, h = hi == r ? (g - b) / span : hi == g ? 2 + (b - r) / span : 4 + (r - g) / span;
+        return Math.max(0, Math.min(1, y + span / 255f * (.04f + .06f * (float) Math.cos((h - 1) * Math.PI / 3))));
+    }
+
+    // flat gradient fitted to the icon's border, ignoring whatever doesn't belong to the background
+    private static double[] backdrop(float[] v, boolean[] rim, int n) {
+        int[] hist = new int[201]; // values run from -1 to 1
+        int total = 0, seen = 0, mid = 0;
+        for (int i = 0; i < n * n; i++) if (rim[i]) { hist[100 + Math.round(100 * v[i])]++; total++; }
+        while (mid < 200 && (seen += hist[mid]) < total / 2) mid++;
+        boolean[] use = new boolean[n * n];
+        for (int i = 0; i < n * n; i++) use[i] = rim[i] && Math.abs(v[i] - (mid - 100) / 100f) < .26f;
+        double[] p = {(mid - 100) / 100.0, 0, 0};
+        for (int pass = 0; pass < 3; pass++) {
+            double[][] a = new double[3][3];
+            double[] b = new double[3];
+            for (int i = 0; i < n * n; i++) {
+                if (!use[i]) continue;
+                double[] q = {1, (i % n) / (double) n, (i / n) / (double) n};
+                for (int r = 0; r < 3; r++) { for (int k = 0; k < 3; k++) a[r][k] += q[r] * q[k]; b[r] += q[r] * v[i]; }
+            }
+            double whole = det(a);
+            if (Math.abs(whole) < 1e-6) break;
+            for (int k = 0; k < 3; k++) {
+                double[][] m = {a[0].clone(), a[1].clone(), a[2].clone()};
+                for (int r = 0; r < 3; r++) m[r][k] = b[r];
+                p[k] = det(m) / whole;
+            }
+            for (int i = 0; i < n * n; i++) use[i] = rim[i] && Math.abs(v[i] - p[0] - p[1] * (i % n) / n - p[2] * (i / n) / n) < .14;
+        }
+        return p;
+    }
+
+    /**
+     * Which shade each pixel takes (low byte), with the icon shape in the alpha byte.
+     * style 1: dark background, artwork lit. 2: light background. 3: the icon's own brightness.
+     */
+    public static int[] tones(int[] px, int n, int style) {
+        int opaque = 0;
+        for (int c : px) if ((c >>> 24) > 128) opaque++;
+        boolean loose = opaque < .75f * n * n;           // a logo with no background of its own
+        if (loose) px = zoom(px, n, 1.3f);
+        float[] shade = new float[n * n], warm = new float[n * n], cool = new float[n * n];
+        boolean[] rim = new boolean[n * n];
+        float mean = 0, weight = 0;
+        int edge = n / 16;
+        for (int i = 0; i < n * n; i++) {
+            int c = px[i];
+            float a = (c >>> 24) / 255f;
+            shade[i] = shadeOf(c);
+            warm[i] = ((c >> 16 & 255) - (c >> 8 & 255)) / 255f;
+            cool[i] = ((c >> 8 & 255) - (c & 255)) / 255f;
+            mean += shade[i] * a; weight += a;
+            rim[i] = a > .5f && (i % n < edge || i % n >= n - edge || i / n < edge || i / n >= n - edge);
+        }
+        mean /= Math.max(1, weight);
+        double[] base = backdrop(shade, rim, n), baseWarm = backdrop(warm, rim, n), baseCool = backdrop(cool, rim, n);
+        boolean photo = !loose && picture(px, n);
+        float[] diff = new float[n * n], far = new float[n * n];
+        float up = .3f, down = .5f;
+        for (int i = 0; i < n * n; i++) {
+            float a = (px[i] >>> 24) / 255f, fx = (i % n) / (float) n, fy = (i / n) / (float) n;
+            diff[i] = (shade[i] - (float) (base[0] + base[1] * fx + base[2] * fy)) * a;
+            float colour = a * (Math.abs(warm[i] - (float) (baseWarm[0] + baseWarm[1] * fx + baseWarm[2] * fy))
+                    + Math.abs(cool[i] - (float) (baseCool[0] + baseCool[1] * fx + baseCool[2] * fy))) / 2;
+            far[i] = Math.abs(diff[i]) + .5f * colour;
+            if (a > .8f) { up = Math.max(up, diff[i]); down = Math.max(down, -diff[i]); }
+        }
+        float deepest = 0;
+        for (int i = 0; i < n * n; i++) if ((px[i] >>> 24) > 200) deepest = Math.max(deepest, -diff[i]);
+        if (up <= .3f && deepest < .3f) down = Math.max(.14f, deepest);
+        int reach = Math.max(2, n / 90);
+        int[] out = new int[n * n];
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                int i = y * n + x;
+                float a = (px[i] >>> 24) / 255f, sh = shade[i], t;
+                boolean dark = style == 1;
+                float fy = y / (float) n, back = dark ? .18f - .1f * fy : .99f - .07f * fy;
+                if (style == 3) {
+                    float plate = mean > .7f ? .12f : .95f;
+                    t = sh * a + plate * (1 - a);
+                } else if (loose) {
+                    float logo = dark ? .3f + .68f * (float) Math.pow(sh, 1.5) : mean > .8f ? .75f - .6f * sh : .14f + .66f * sh;
+                    t = back + (logo - back) * a;
+                } else if (photo) {
+                    t = dark ? .08f + .84f * sh : .22f + .76f * sh;
+                } else {
+                    int core = i;
+                    for (int v = Math.max(0, y - reach); v <= Math.min(n - 1, y + reach); v++)
+                        for (int u = Math.max(0, x - reach); u <= Math.min(n - 1, x + reach); u++)
+                            if (far[v * n + u] > far[core]) core = v * n + u;
+                    int c = px[core];
+                    int r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+                    float chroma = Math.min(1, (Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b))) / 255f * 1.5f);
+                    boolean cast = false;
+                    if (diff[i] < 0 && diff[i] > -.25f) {
+                        int wide = n / 18, step = Math.max(1, n / 90);
+                        for (int v = Math.max(0, y - wide); v <= Math.min(n - 1, y + wide) && !cast; v += step)
+                            for (int u = Math.max(0, x - wide); u <= Math.min(n - 1, x + wide); u += step)
+                                if (diff[v * n + u] > .2f) { cast = true; break; }
+                    }
+                    float colourful = smooth(.06f, .22f, chroma);
+                    float hued = dark ? .14f + .86f * shade[core] : 1 - .8f * shade[core];
+                    // contrast is raised to a power so faint shadows stay faint
+                    float grey = Math.min(1, (float) Math.pow(Math.abs(diff[core]) / (diff[core] < 0 ? down : up), 1.5));
+                    float value = colourful * hued + (1 - colourful) * grey;
+                    float cover = cast || far[core] < .02f ? 0 : Math.min(1, far[i] / far[core]) * smooth(.015f, .1f, far[core]);
+                    float front = dark ? 1f - .1f * fy : .1f + .14f * fy;
+                    t = back + (front - back) * value * cover;
+                }
+                float u = Math.abs(2f * x + 1 - n) / n, w = Math.abs(2f * y + 1 - n) / n;
+                float round = (float) Math.pow(Math.pow(u, 4.6) + Math.pow(w, 4.6), 1 / 4.6);
+                int clip = (int) (255 * Math.max(0, Math.min(1, (1 - round) * n / 2 + .5f)));
+                out[i] = clip << 24 | (int) (255 * Math.max(0, Math.min(1, t)));
+            }
+        return out;
+    }
+
+    public static int[] tint(int[] tones, int[] ramp) {
+        int[] o = new int[tones.length];
+        for (int i = 0; i < o.length; i++) o[i] = tones[i] & 0xff000000 | ramp[tones[i] & 255] & 0xffffff;
         return o;
     }
 
@@ -383,6 +603,20 @@ public final class IconGlass {
             if (off[c]) outer += list.get(c).length; else inner += list.get(c).length;
         }
         boolean drop = inner > .01f * n * n && inner >= .4f * outer;
+        float[] strength = new float[list.size()], filled = new float[list.size()];
+        int main = -1;
+        for (int c = 0; c < list.size(); c++) {
+            int x0 = n, x1 = 0, y0 = n, y1 = 0;
+            for (int p : list.get(c)) {
+                strength[c] += m[p] / list.get(c).length;
+                x0 = Math.min(x0, p % n); x1 = Math.max(x1, p % n); y0 = Math.min(y0, p / n); y1 = Math.max(y1, p / n);
+            }
+            filled[c] = list.get(c).length / (float) ((x1 - x0 + 1) * (y1 - y0 + 1));
+            if (main < 0 || list.get(c).length > list.get(main).length) main = c;
+        }
+        for (int c = 0; c < list.size(); c++)
+            if (filled[c] < .32f && filled[main] > .4f && list.get(main).length > 3 * list.get(c).length && strength[c] < .86f * strength[main])
+                for (int p : list.get(c)) m[p] = 0;
         for (int c = 0; c < list.size(); c++)
             if (list.get(c).length < n * n * .0004f || (drop && off[c]))
                 for (int p : list.get(c)) m[p] = 0;

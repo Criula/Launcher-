@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.*
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +18,11 @@ import android.provider.MediaStore
 import android.text.TextPaint
 import android.text.TextUtils
 import android.view.GestureDetector
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
 import android.view.MotionEvent
 import android.view.View
 import android.widget.OverScroller
@@ -31,7 +37,7 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.roundToInt
 
-private const val LOOK = 6 // raise when the drawing changes, so cached icons are redrawn
+private const val LOOK = 7 // raise when the drawing changes, so cached icons are redrawn
 
 class MainActivity : Activity() {
     private lateinit var view: GlassView
@@ -73,6 +79,10 @@ class MainActivity : Activity() {
 private class App(val label: String, val target: ComponentName, val icon: Drawable, val stamp: Long) {
     var glyph: Bitmap? = null
     var busy = false
+    var tones: IntArray? = null // flat tinted mode
+    var toneStyle = 0
+    var flatArt: Bitmap? = null
+    var flatVersion = 0
 }
 
 class GlassView(context: Context, private val onPick: () -> Unit) : View(context) {
@@ -89,6 +99,12 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     private var rimWidget: Bitmap? = null
     private var offset = 0f // horizontal page position in pixels
     private var startPage = 0
+    private val prefs = context.getSharedPreferences("styles", Context.MODE_PRIVATE)
+    private var flat = prefs.getInt("flat", 0) // 0 glass, 1 tinted dark, 2 tinted light, 3 original shades
+    private var hue = prefs.getInt("hue", 150)
+    private var strength = prefs.getInt("strength", 45)
+    private var ramp = IconGlass.ramp(hue.toFloat(), strength / 100f)
+    private var rampVersion = 1
     private var flung = false
     private var lensCache = HashMap<Long, Triple<FloatArray, FloatArray, FloatArray>>()
     private val triangles = IconGlass.triangles()
@@ -265,6 +281,13 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
 
     // A glass surface at screen position x, y (the canvas is already moved there), bending what's behind it
     private fun glass(c: Canvas, x: Float, y: Float, w: Int, h: Int, k: Float, filter: ColorMatrixColorFilter, rim: Bitmap) {
+        if (flat > 0) {
+            val alpha = if (filter === dockTints[look]) 160 else 236
+            shade.clearShadowLayer()
+            shade.color = (ramp[if (flat == 2) 232 else 42] and 0xffffff) or (alpha shl 24)
+            c.drawPath(squircle(w.toFloat(), h.toFloat(), k), shade)
+            return
+        }
         val bg = soft ?: return
         shade.color = Color.BLACK
         shade.setShadowLayer(9 * dp, 0f, 3 * dp, Color.argb(80, 40, 16, 4))
@@ -288,6 +311,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     }
 
     private fun drawIcon(canvas: Canvas, app: App, x: Float, y: Float, s: Int) {
+        if (flat > 0) { drawFlat(canvas, app, x, y, s); return }
         val rim = rimTile?.takeIf { it.width == s }
             ?: Bitmap.createBitmap(IconGlass.frame(s, s, .31f * s, s / 214f), s, s, Bitmap.Config.ARGB_8888).also { rimTile = it }
         canvas.save()
@@ -307,6 +331,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
     override fun onDraw(canvas: Canvas) {
         val wall = sharp ?: return
         canvas.drawBitmap(wall, 0f, 0f, null)
+        if (flat == 1) canvas.drawColor(Color.argb(70, 0, 0, 0)) // iOS dims the wallpaper in dark tinted
         val s = iconSize()
         if (s < 8) return
         val cell = width / 4f
@@ -358,6 +383,175 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         dock.forEachIndexed { j, app -> drawIcon(canvas, app, dockX(j), dockTop() + (dockHeight() - s) / 2f, s) }
     }
 
+    // ---- flat tinted icons
+    private fun drawFlat(canvas: Canvas, app: App, x: Float, y: Float, s: Int) {
+        canvas.save()
+        canvas.translate(x, y)
+        if (app === held) canvas.scale(.92f, .92f, s / 2f, s / 2f)
+        val map = app.tones
+        if (map == null || map.size != s * s || app.toneStyle != flat) requestTones(app, s)
+        if (map != null && map.size == s * s) {
+            val art = app.flatArt?.takeIf { app.flatVersion == rampVersion }
+                ?: Bitmap.createBitmap(IconGlass.tint(map, ramp), s, s, Bitmap.Config.ARGB_8888).also {
+                    app.flatArt = it; app.flatVersion = rampVersion
+                }
+            canvas.drawBitmap(art, 0f, 0f, null)
+        } else {
+            shade.clearShadowLayer()
+            shade.color = ramp[42]
+            canvas.drawPath(squircle(s.toFloat(), s.toFloat(), .31f * s), shade)
+        }
+        canvas.restore()
+    }
+
+    // The icon exactly as the app supplies it
+    private fun original(icon: Drawable, n: Int): IntArray {
+        val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        if (icon is AdaptiveIconDrawable) {
+            for (layer in listOf(icon.background, icon.foreground)) {
+                layer?.setBounds(-n / 4, -n / 4, n + n / 4, n + n / 4)
+                layer?.draw(c)
+            }
+        } else {
+            icon.setBounds(0, 0, n, n)
+            icon.draw(c)
+        }
+        val px = IntArray(n * n)
+        b.getPixels(px, 0, n, 0, 0, n, n)
+        b.recycle()
+        return px
+    }
+
+    private fun requestTones(app: App, s: Int) {
+        if (app.busy || worker.isShutdown) return
+        app.busy = true
+        val style = flat
+        worker.execute {
+            val made = runCatching { IconGlass.tones(original(app.icon, s), s, style) }.getOrElse { IntArray(s * s) }
+            post { app.tones = made; app.toneStyle = style; app.flatArt = null; app.busy = false; invalidate() }
+        }
+    }
+
+    private fun retint() {
+        ramp = IconGlass.ramp(hue.toFloat(), strength / 100f)
+        rampVersion++
+        prefs.edit().putInt("hue", hue).putInt("strength", strength).apply()
+        invalidate()
+    }
+
+    private fun rounded(fill: Int, radius: Float): GradientDrawable {
+        val shape = GradientDrawable()
+        shape.setColor(fill)
+        shape.cornerRadius = radius
+        return shape
+    }
+
+    private fun customize() {
+        val pad = (18 * dp).toInt()
+        val sheet = LinearLayout(context)
+        sheet.orientation = LinearLayout.VERTICAL
+        sheet.setPadding(pad, pad / 2, pad, pad)
+        var dialog: AlertDialog? = null
+
+        fun heading(name: String) {
+            val label = TextView(context)
+            label.setText(name)
+            label.setTextColor(Color.argb(160, 255, 255, 255))
+            label.setPadding(0, pad / 2, 0, pad / 3)
+            sheet.addView(label)
+        }
+        // an iOS segmented control; returns a function that repaints the selection
+        fun segments(names: List<String>, chosen: () -> Int, pick: (Int) -> Unit): () -> Unit {
+            val row = LinearLayout(context)
+            row.background = rounded(Color.argb(36, 255, 255, 255), 14 * dp)
+            row.setPadding(4, 4, 4, 4)
+            val items = names.map { TextView(context) }
+            val repaint = {
+                items.forEachIndexed { i, item ->
+                    item.background = rounded(if (i == chosen()) Color.WHITE else Color.TRANSPARENT, 11 * dp)
+                    item.setTextColor(if (i == chosen()) Color.BLACK else Color.WHITE)
+                }
+            }
+            items.forEachIndexed { i, item ->
+                item.setText(names[i])
+                item.gravity = Gravity.CENTER
+                item.setPadding(0, pad / 2, 0, pad / 2)
+                item.setOnClickListener { pick(i); repaint() }
+                row.addView(item, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            repaint()
+            sheet.addView(row)
+            return repaint
+        }
+        fun track(colors: IntArray): GradientDrawable {
+            val line = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, colors)
+            line.cornerRadius = 12 * dp
+            return line
+        }
+        fun slider(top: Int, start: Int, change: (Int) -> Unit): SeekBar {
+            val bar = SeekBar(context)
+            bar.setMax(top)
+            bar.setProgress(start)
+            bar.maxHeight = (16 * dp).toInt()
+            bar.minHeight = (16 * dp).toInt()
+            bar.setPadding(pad, pad / 2, pad, pad / 2)
+            bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) { change(progress) }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+            sheet.addView(bar)
+            return bar
+        }
+
+        heading("Style")
+        val style = segments(listOf("Amber", "Brown", "Dark", "Light", "Shades"), { if (flat == 0) look else flat + 1 }) {
+            if (it < 2) { flat = 0; look = it } else flat = it - 1
+            prefs.edit().putInt("flat", flat).putInt("look", look).apply()
+            invalidate()
+        }
+        heading("Tint colour")
+        var amount: SeekBar? = null
+        fun tinted() {
+            if (flat == 0) { flat = 1; prefs.edit().putInt("flat", flat).apply(); style() }
+            retint()
+            amount?.progressDrawable = track(intArrayOf(IconGlass.ramp(0f, 0f)[165], IconGlass.ramp(hue.toFloat(), 1f)[165]))
+        }
+        val colour = slider(360, hue) { hue = it; tinted() }
+        colour.progressDrawable = track(IntArray(13) { IconGlass.ramp(it * 30f, .9f)[170] })
+        amount = slider(100, strength) { strength = it; tinted() }
+        amount?.progressDrawable = track(intArrayOf(IconGlass.ramp(0f, 0f)[165], IconGlass.ramp(hue.toFloat(), 1f)[165]))
+
+        val swatches = LinearLayout(context)
+        // grey, red, amber, yellow, sage, blue, violet, rose
+        for ((h, k) in listOf(0 to 0, 29 to 85, 62 to 85, 95 to 80, 150 to 45, 255 to 85, 305 to 80, 355 to 70)) {
+            val dot = View(context)
+            dot.background = rounded(IconGlass.ramp(h.toFloat(), k / 100f)[165], 40 * dp)
+            dot.setOnClickListener { colour.setProgress(h); amount?.setProgress(k) }
+            val size = LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f)
+            size.setMargins(8, pad / 2, 8, 0)
+            swatches.addView(dot, size)
+        }
+        sheet.addView(swatches)
+
+        heading("Wallpaper")
+        segments(listOf("Fireworks", "Dusk", "Photo"), { listOf(2, 0, 1)[styles.getInt("paper", 1)] }) {
+            if (it == 2) { dialog?.dismiss(); onPick() }
+            else { styles.edit().putInt("paper", it + 1).apply(); prepare() }
+        }
+
+        val made = AlertDialog.Builder(context).setView(sheet).create()
+        dialog = made
+        made.window?.setBackgroundDrawable(rounded(Color.argb(238, 28, 28, 32), 30 * dp))
+        made.window?.setGravity(Gravity.BOTTOM)
+        made.window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        made.show()
+    }
+
+    private fun inkColor() = if (flat == 0) Color.rgb(250, 243, 232) else ramp[if (flat == 2) 40 else 222]
+    private fun onInk() = if (flat == 0) Color.rgb(40, 24, 14) else ramp[if (flat == 2) 232 else 42]
+
     // ---- widgets: a clock and this month, from the phone's own time
     private fun widgetW() = (width / 4f + iconSize()).toInt()
     private fun widgetH() = (pitch() + iconSize()).toInt()
@@ -371,7 +565,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             ?: Bitmap.createBitmap(IconGlass.frame(w, h, k, iconSize() / 214f), w, h, Bitmap.Config.ARGB_8888).also { rimWidget = it }
         val now = Calendar.getInstance()
         val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(250, 243, 232); textAlign = Paint.Align.CENTER; strokeCap = Paint.Cap.ROUND
+            color = inkColor(); textAlign = Paint.Align.CENTER; strokeCap = Paint.Cap.ROUND
             typeface = Typeface.DEFAULT_BOLD
         }
         for (n in 0..1) {
@@ -381,7 +575,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             glass(c, x, top(), w, h, k, tileTints[look], rim)
             if (n == 0) clockFace(c, w / 2f, h / 2f, w * .43f, now, ink) else month(c, w, h, now, ink)
             c.restore()
-            ink.color = Color.rgb(250, 243, 232)
+            ink.color = inkColor()
             c.drawText(if (n == 0) "Clock" else "Calendar", x + w / 2f, top() + h + 17 * dp, text)
         }
         postInvalidateDelayed(60000 - System.currentTimeMillis() % 60000)
@@ -422,10 +616,10 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
             val cell = lead + day - 1
             val x = pad + col * (cell % 7 + .5f)
             val y = pad + row * (cell / 7 + 2.9f)
-            ink.color = Color.rgb(250, 243, 232)
+            ink.color = inkColor()
             if (day == today) {
                 c.drawCircle(x, y - row * .22f, row * .48f, ink)
-                ink.color = Color.rgb(40, 24, 14)
+                ink.color = onInk()
             }
             c.drawText(day.toString(), x, y, ink)
         }
@@ -504,17 +698,6 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         postInvalidateOnAnimation()
     }
 
-    private fun menu() {
-        AlertDialog.Builder(context)
-            .setItems(arrayOf("Choose a photo", "Wallpaper: fireworks", "Wallpaper: dusk", "Look: amber", "Look: brown")) { _, which ->
-                when (which) {
-                    0 -> onPick()
-                    1, 2 -> { styles.edit().putInt("paper", which).apply(); prepare() }
-                    else -> { look = which - 3; styles.edit().putInt("look", look).apply(); invalidate() }
-                }
-            }.show()
-    }
-
     private fun cycleStyle(app: App) {
         if (app.busy) return
         val key = app.target.flattenToString()
@@ -560,7 +743,7 @@ class GlassView(context: Context, private val onPick: () -> Unit) : View(context
         }
         override fun onLongPress(e: MotionEvent) {
             val app = appAt(e.x, e.y)
-            if (app != null) cycleStyle(app) else menu()
+            if (app != null && flat == 0) cycleStyle(app) else customize()
         }
     })
 
